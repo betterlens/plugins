@@ -13,7 +13,7 @@ bun add @betterlens/connector
 ## Connect a project
 
 1. Generate a dedicated random key for the project, for instance with `openssl rand -hex 32`. Store it in your server's secret manager. Use 32–256 printable ASCII characters without spaces. Keep this key separate from Better Auth, billing, and payment provider secrets.
-2. Register the server plugin. It works independently of the billing package.
+2. Register the server plugin. It works independently of the billing and waitlist packages.
 3. In BetterLens, add the project's full Better Auth base URL, such as `https://app.example.org/api/auth`, and the same key. BetterLens needs HTTPS access to this path on port 443. Test the connection and save.
 
 ```ts
@@ -35,21 +35,27 @@ Each route is a GET under the Better Auth base path. BetterLens sends `Authoriza
 
 | Route | Returned data |
 | --- | --- |
-| `/betterlens/features` | Protocol version 1 and availability of name search, database sessions, organizations, plans, credits and licenses |
+| `/betterlens/features` | Protocol version 1 and availability of name search, database sessions, organizations, waitlist, plans, credits and licenses |
 | `/betterlens/overview` | Users, active sessions, registrations over 7 and 30 UTC days and five recent signups |
 | `/betterlens/users` | Profiles, verification, linked providers and active session counts. Search by full email or user ID with `q`. Optional `verified`, `sort` and `order`. [Partial name search](#experimental-name-search) is opt-in. |
 | `/betterlens/users/:id` | Profile, up to 100 recent linked accounts and 100 active sessions, with `moreAccounts` and `moreSessions` |
 | `/betterlens/sessions` | Unexpired database sessions with user, IP, user agent and dates |
 | `/betterlens/organizations` | Names, slugs and creation dates with the organization plugin |
 | `/betterlens/organizations/:id/members` | Organization name and member profiles, roles and join dates |
+| `/betterlens/waitlist` | Email, locale and registration time, ordered by email. Accepts `page` and `limit` and returns `items` and `hasMore` |
+| `/betterlens/waitlist/overview` | Total registrations and counts over 7 and 30 UTC days, returned as `total`, `new7`, `new30` and `asOf` |
 | `/betterlens/billing` | Optional active subscription and wallet counts. Pass `?userId=...` for the stored plan, source, expiration, conflict, credit balances and active licenses |
 | `/betterlens/billing/subscriptions` | Active subscriptions only, with plan, provider and expiry |
 | `/betterlens/billing/credits` | Available, monthly, permanent and reserved credits for each stored wallet |
-| `/betterlens/billing/licenses` | Active, expired and refunded licenses grouped by account, with renewal dates combined into one expiry per license |
+| `/betterlens/billing/licenses` | Device licenses with ID, name, status and expiry. Pass `?userId=...` to select one account. |
 
 The `version` field identifies the response format and is independent of the npm package version. Users, sessions, organizations and members return `hasMore` and accept `page` (starting at 1) and `limit` (1–100, default 25). The user directory reads at most 500 linked accounts and 500 sessions plus one overflow row. If either limit is exceeded, that column is `null` for the page. Open a user profile for details.
 
 When sessions live only in secondary storage, features reports `sessions: false`. Overview, directory and profile responses return `sessions: null`, and the sessions route returns 404. The connector never reads secondary storage. No passwords, session tokens or OAuth tokens are returned.
+
+### Waitlist
+
+Register `waitlist()` from `@betterlens/waitlist` and set `connector({ apiKey, waitlist: true })` to share waitlist entries with the holder of the project key. Otherwise the feature is false and both waitlist views return 404 for authorized requests. Waitlist registrations are counted separately from users.
 
 ### Experimental name search
 
@@ -76,14 +82,20 @@ The connector advertises `nameSearch: true` in `/betterlens/features`. In **User
 
 Use `connector({ apiKey, billing: true })` with the matching billing plugin to opt in. Reads never refresh a provider, initialize a wallet, settle a charge, sign a certificate or release a hold. A stored hold can remain visible until the next billing operation. An unused wallet has no recorded balance. Available credits already exclude reservations and may be negative.
 
-Each enabled billing directory returns `items` for up to 25 accounts ordered by user ID. Start without parameters. Pass the returned `next` as `?after=...` or `previous` as `?before=...`. Each page uses one range read and at most one lookup for all names and emails. There is no total count or offset. Disabled directories return 404.
+Subscription and credit directories return `items` for up to 25 accounts ordered by user ID. Start without parameters. Pass the returned `next` as `?after=...` or `previous` as `?before=...`. Each page uses one range read and at most one lookup for all names and emails. There is no total count or offset. Disabled directories return 404.
 
 The subscription list and overview count require a paid plan from the current catalog and an expiry strictly after the billing clock's current time. Filtering happens before pagination. A pack, a license or a checkout alone never qualifies. Free users remain visible in Users.
 
-The license directory reads up to 100 receipts and one lookahead row. An account spanning the boundary moves to the next page. If a single account exceeds 100 receipts, its `licenses` field is `null` to avoid a partial expiry. The profile only shows active licenses and has its own limit of 100 eligible receipts. A license-only catalog skips billing counts on the overview. The application's license check remains independent.
+### License lookup
+
+- `GET /betterlens/billing/licenses` returns up to 25 licenses, grouped by owner within the page.
+- `GET /betterlens/billing/licenses?userId=USER_ID` lists one owner’s licenses across all statuses. Keep the same filter when passing `&after=NEXT` or `&before=PREVIOUS`. Use the returned cursors, which refer to license IDs.
+- `GET /betterlens/billing?userId=USER_ID` includes the active licenses in the account summary. If more than 100 are active, the summary returns `licenses: null`. Use the directory for all pages.
+
+The directory fetches up to 26 rows to detect the next page and looks up the owners in one batch. A customer can appear on successive pages. Codes, fingerprints, device names and Stripe identifiers stay private. A license-only catalog skips billing counts on the overview.
 
 ### Database load
 
-Each plugin instance allows four concurrent dashboard reads. Extra reads receive HTTP 429. An overview uses at most five adapter reads, a user page or profile three, and a billing profile four. The connector reads only the displayed records and uses database counts for overview totals. BetterLens caches successful overview and billing totals for one minute per connection. User details stay uncached.
+Each connector instance allows four concurrent dashboard reads. The billing endpoints also share a limit of 15 requests per rolling second per instance. Excess requests receive HTTP 429 before a connector query. An overview uses at most five adapter reads, a user page or profile three, and a billing profile four. The connector reads only the displayed records and uses database counts for overview totals. BetterLens caches successful overview and billing totals for one minute per connection. User details stay uncached.
 
 Exact counts and deep offset pagination can still be expensive. On large installations inspect query plans for the actual data distribution. Check indexes on `user(createdAt)`, `session(createdAt)`, `account(userId)` and `session(userId)` first. For large organizations check `member(organizationId, createdAt)`. For selective session expiry counts, evaluate `session(expiresAt)`. The billing plugin declares indexes on `billingAccounts(plan, userId)` and `billingAccounts(planExpiresAt)` when subscriptions are enabled. With multiple plans, SQLite may walk the user ID index to find enough active accounts. The application owns migrations. The connector never runs DDL.

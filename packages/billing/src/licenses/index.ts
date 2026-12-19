@@ -1,176 +1,220 @@
+import { createHash, randomBytes } from "node:crypto";
 import type { BetterAuthPlugin, DBAdapter } from "better-auth";
 import { APIError, createAuthEndpoint, sensitiveSessionMiddleware } from "better-auth/api";
+import { symmetricDecrypt, symmetricEncrypt, type SecretConfig } from "better-auth/crypto";
 import { z } from "zod";
-import { accountKey } from "../accounts.js";
 import { identifier } from "../credits/schema.js";
-import { signer, type License, type SigningOptions } from "./signature.js";
+import { signer, type SigningOptions } from "./signature.js";
 
+const text = { type: "string", required: true } as const;
+const optional = { type: "string", required: false } as const;
 export const licenseSchema = {
-  billingLicensePayments: {
+  billingLicenses: {
     fields: {
-      userId: {
-        type: "string",
-        required: false,
-        references: { model: "user", field: "id", onDelete: "set null" },
-      },
-      reference: { type: "string", required: true, unique: true },
-      license: { type: "string", required: true },
-      paidAt: { type: "date", required: false },
-      refunded: { type: "boolean", required: true },
-      adjustedAt: { type: "date", required: false },
+      userId: { ...text, index: true, references: { model: "user", field: "id", onDelete: "cascade" } },
+      subscriptionId: { ...text, unique: true },
+      license: text,
+      status: text,
+      expiresAt: { type: "date", required: true },
+      cancelAtPeriodEnd: { type: "boolean", required: true },
+      revision: text,
+      codeHash: { ...text, unique: true },
+      encryptedCode: text,
+      fingerprint: optional,
+      deviceName: optional,
     },
-    indexes: [{ fields: ["userId", "license", "paidAt"] }],
   },
 } satisfies BetterAuthPlugin["schema"];
 
-export interface Receipt {
-  userId: string | null;
+export interface LicenseState {
   license: string;
-  paidAt: Date | null;
-  refunded: boolean;
-  adjustedAt: Date | null;
+  status: string;
+  expiresAt: Date;
+  cancelAtPeriodEnd: boolean;
 }
 
-function nextYear(date: Date) {
-  const end = new Date(date);
-  end.setUTCFullYear(end.getUTCFullYear() + 1);
-  if (end.getUTCMonth() !== date.getUTCMonth()) end.setUTCDate(0);
-  return end;
-}
+type Row = LicenseState & {
+  id: string;
+  fingerprint: string | null;
+  deviceName: string | null;
+  encryptedCode: string;
+  revision: string;
+};
 
-/* A renewal extends the later of the previous expiry and the payment date.
- * Both the dashboard and the app use the same chronological calculation. */
-function expirations(purchases: { license: string; paidAt: Date }[]) {
-  const expiries = new Map<string, Date>();
-  for (const { license, paidAt } of purchases) {
-    const end = expiries.get(license);
-    expiries.set(license, nextYear(end && end > paidAt ? end : paidAt));
-  }
-  return expiries;
-}
+const model = "billingLicenses";
+const digest = (code: string) => createHash("sha256").update(code).digest("hex");
+const activatePath = "/licenses/activate";
+const activation = z.strictObject({
+  code: z.string().regex(/^[A-Za-z0-9_-]{32}$/),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+  deviceName: z.string().trim().min(1).max(100).optional(),
+});
 
 export function licenses(
   database: () => DBAdapter,
   names: string[],
   now: () => Date,
-  signing?: SigningOptions,
+  signing: SigningOptions,
 ) {
-  const sign = signing && signer(signing);
+  const sign = signer(signing);
+  let key: string | SecretConfig;
 
-  /* One paid receipt adds a calendar year. Replaying a receipt never extends it.
-   * Rebuild from the annual receipts so refunds can arrive before or after a payment. */
-  async function active(userId: string, name?: string) {
-    const at = now();
-    const purchases = await database().findMany<{ license: string; paidAt: Date }>({
-      model: "billingLicensePayments",
-      select: ["license", "paidAt"],
+  /* One stable code per subscription. Concurrent notifications must re-read Stripe
+   * if another delivery committed while the provider request was in flight. */
+  async function sync(userId: string, subscriptionId: string, read: () => Promise<LicenseState | null>) {
+    const db = database();
+    const where = [{ field: "subscriptionId", value: identifier(subscriptionId) }];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const row = await db.findOne<{ userId: string; revision: string }>({
+        model,
+        where,
+        select: ["userId", "revision"],
+      });
+      if (row && row.userId !== userId) throw new Error("License owner mismatch");
+      const state = await read();
+      if (!state && !row) return false;
+      const revision = crypto.randomUUID();
+      if (row) {
+        const updated = await db.updateMany({
+          model,
+          where: [...where, { field: "revision", value: row.revision }],
+          update: { ...(state ?? { status: "canceled" }), revision },
+        });
+        if (updated === 1) return !!state;
+        continue;
+      }
+      const code = randomBytes(24).toString("base64url");
+      const encryptedCode = await symmetricEncrypt({ key, data: code });
+      try {
+        await db.create({
+          model,
+          data: { userId, subscriptionId, ...state, revision, codeHash: digest(code), encryptedCode },
+        });
+        return true;
+      } catch (error) {
+        if (!(await db.findOne({ model, where, select: ["id"] }))) throw error;
+      }
+    }
+    throw new Error("Concurrent license update");
+  }
+
+  /* Only the signed-in owner can retrieve the code. Connector reads never decrypt it. */
+  function project({ license, status, expiresAt }: Pick<LicenseState, "license" | "status" | "expiresAt">) {
+    if (status === "active" && (expiresAt <= now() || !names.includes(license))) status = "expired";
+    return { license, status, expiresAt };
+  }
+
+  async function list(userId: string, after?: string) {
+    const rows = await database().findMany<Row>({
+      model,
+      select: [
+        "id",
+        "license",
+        "status",
+        "expiresAt",
+        "cancelAtPeriodEnd",
+        "fingerprint",
+        "deviceName",
+        "encryptedCode",
+      ],
       where: [
         { field: "userId", value: identifier(userId) },
-        { field: "license", operator: "in", value: name ? [name] : names },
-        { field: "refunded", value: false },
-        { field: "paidAt", operator: "lte", value: at },
+        ...(after ? [{ field: "id", operator: "gt" as const, value: identifier(after) }] : []),
       ],
-      sortBy: { field: "paidAt", direction: "asc" },
-      limit: name ? Number.MAX_SAFE_INTEGER : 101,
+      sortBy: { field: "id", direction: "asc" },
+      limit: 51,
     });
-    // Avoid returning a partial expiry if a dashboard read hits its limit.
-    if (!name && purchases.length > 100) throw new APIError("SERVICE_UNAVAILABLE");
-    return [...expirations(purchases)]
-      .filter(([, expiry]) => expiry > at)
-      .map(([license, expiresAt]) => ({ license, expiresAt }));
-  }
-
-  function history(rows: Pick<Receipt, "license" | "paidAt" | "refunded">[]) {
-    const at = now();
-    const paid = rows.flatMap(({ license, paidAt, refunded }) =>
-      paidAt && paidAt <= at && names.includes(license) ? [{ license, paidAt, refunded }] : [],
-    );
-    paid.sort((a, b) => +a.paidAt - +b.paidAt);
-    const expiries = expirations(paid.filter((row) => !row.refunded));
-    return [...new Set(paid.map((row) => row.license))].sort().map((license) => {
-      const expiresAt = expiries.get(license) ?? null;
-      const status = !expiresAt ? "refunded" : expiresAt > at ? "active" : "expired";
-      return { license, expiresAt, status };
-    });
-  }
-
-  async function get(userId: string, name?: string): Promise<License | null> {
-    const license = name ?? (names.length === 1 ? names[0] : undefined);
-    if (!license || !names.includes(license))
-      throw new APIError("BAD_REQUEST", { message: "Unknown license" });
-    const [current] = await active(userId, license);
-    return current ? { userId, ...current } : null;
-  }
-
-  async function checkPurchase(userId: string, name: string, renew?: string) {
-    const active = await get(userId, name);
-    if (active?.expiresAt.toISOString() !== renew)
-      throw new APIError("CONFLICT", {
-        code: "LICENSE_CHANGED",
-        message: "Check current license before renewing",
-      });
-  }
-
-  /* Serialize on the account even when the refund precedes the payment. */
-  async function record(
-    userId: string,
-    reference: string,
-    name: string,
-    change: { paidAt: Date } | { refunded: boolean; adjustedAt: Date },
-  ) {
-    await database().transaction(async (tx) => {
-      const owner = await tx.update({
-        model: "billingAccounts",
-        where: accountKey(userId),
-        update: { userId },
-      });
-      if (!owner) throw new Error("Missing license owner");
-      const where = [{ field: "reference", value: reference }];
-      const previous = await tx.findOne<Receipt>({ model: "billingLicensePayments", where });
-      if (previous && (previous.userId !== userId || previous.license !== name))
-        throw new Error("License receipt mismatch");
-      if (!previous) {
-        await tx.create({
-          model: "billingLicensePayments",
-          data: { userId, reference, license: name, refunded: false, ...change },
-        });
-      } else if (
-        "paidAt" in change
-          ? !previous.paidAt
-          : !previous.adjustedAt || change.adjustedAt >= previous.adjustedAt
-      ) {
-        await tx.update({ model: "billingLicensePayments", where, update: change });
-      }
-    });
-  }
-
-  async function issue(userId: string, name?: string) {
-    if (!sign) throw new APIError("NOT_FOUND");
-    const license = await get(userId, name);
-    if (!license) throw new APIError("NOT_FOUND", { message: "No active license" });
-    return sign(license);
-  }
-
-  const read = {
-    method: "GET" as const,
-    metadata: { noStore: true },
-    use: [sensitiveSessionMiddleware],
-    query: z.strictObject({ license: z.string().optional() }).optional(),
-  };
-  return {
-    record,
-    view: { active, history },
-    checkPurchase,
-    commands: { get, ...(sign && { issue }) },
-    endpoints: {
-      getLicense: createAuthEndpoint("/licenses/get", read, async (ctx) =>
-        ctx.json(await get(ctx.context.session.user.id, ctx.query?.license)),
-      ),
-      ...(sign && {
-        licenseCertificate: createAuthEndpoint("/licenses/certificate", read, async (ctx) =>
-          ctx.json({ token: await issue(ctx.context.session.user.id, ctx.query?.license) }),
-        ),
+    const items = await Promise.all(
+      rows.slice(0, 50).map(async (row) => {
+        const state = project(row);
+        return {
+          id: row.id,
+          ...state,
+          cancelAtPeriodEnd: row.cancelAtPeriodEnd,
+          activated: !!row.fingerprint,
+          deviceName: row.deviceName ?? null,
+          code: state.status === "active" ? await symmetricDecrypt({ key, data: row.encryptedCode }) : null,
+        };
       }),
+    );
+    return { items, next: rows.length > 50 ? items.at(-1)!.id : undefined };
+  }
+
+  /* Bind once. An identical retry can refresh the signed expiry without another write. */
+  async function activate({ code, fingerprint, deviceName }: z.output<typeof activation>) {
+    const db = database();
+    const where = [{ field: "codeHash", value: digest(code) }];
+    const denied = () => new APIError("FORBIDDEN", { message: "License unavailable" });
+    const read = () =>
+      db.findOne<Row>({
+        model,
+        where,
+        select: ["id", "license", "status", "expiresAt", "revision", "fingerprint"],
+      });
+    let row = await read();
+    if (row && !row.fingerprint && project(row).status === "active") {
+      const changed = await db.updateMany({
+        model,
+        where: [...where, { field: "revision", value: row.revision }, { field: "fingerprint", value: null }],
+        update: { fingerprint, deviceName: deviceName ?? null },
+      });
+      if (!changed) row = await read();
+      else row.fingerprint = fingerprint;
+    }
+    if (!row || row.fingerprint !== fingerprint || project(row).status !== "active") throw denied();
+    return { token: await sign({ ...row, fingerprint }) };
+  }
+
+  // Bound public traffic across IPs before any adapter call. Never queue requests.
+  const attempts: number[] = [];
+  let inFlight = 0;
+  const metadata = { noStore: true } as const;
+  return {
+    bind(secret: string | SecretConfig) {
+      key = secret;
+    },
+    sync,
+    view: {
+      project,
+      active: () => [
+        { field: "status", value: "active" },
+        { field: "license", operator: "in" as const, value: names },
+        { field: "expiresAt", operator: "gt" as const, value: now() },
+      ],
+    },
+    commands: { list },
+    rateLimit: [{ pathMatcher: (path: string) => path === activatePath, window: 60, max: 10 }],
+    endpoints: {
+      listLicenses: createAuthEndpoint(
+        "/licenses/list",
+        {
+          method: "GET",
+          metadata,
+          use: [sensitiveSessionMiddleware],
+          query: z.strictObject({ after: z.string().min(1).max(256).optional() }).optional(),
+        },
+        async (ctx) => ctx.json(await list(ctx.context.session.user.id, ctx.query?.after)),
+      ),
+      activateLicense: createAuthEndpoint(
+        activatePath,
+        { method: "POST", metadata, body: activation },
+        async (ctx) => {
+          const time = Date.now();
+          while (attempts.length && attempts[0]! <= time) attempts.shift();
+          if (inFlight >= 4 || attempts.length >= 100) {
+            const retry = attempts.length >= 100 ? Math.ceil((attempts[0]! - time) / 1000) : 1;
+            ctx.setHeader("X-Retry-After", String(retry));
+            throw new APIError("TOO_MANY_REQUESTS");
+          }
+          attempts.push(time + 60_000);
+          inFlight++;
+          try {
+            return ctx.json(await activate(ctx.body));
+          } finally {
+            inFlight--;
+          }
+        },
+      ),
     },
   };
 }

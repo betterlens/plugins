@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { z } from "zod";
-import { catalog, type Provider } from "./catalog.js";
+import { catalog, validInterval, type Provider } from "./catalog.js";
 
 type Get = (url: string, init: RequestInit) => Promise<Response>;
 type Catalog = ReturnType<typeof catalog>;
@@ -28,15 +28,16 @@ async function stripe(c: Catalog, config: unknown, request: Get) {
     type: z.string(),
     recurring: z.object({ interval: z.string(), interval_count: z.number() }).nullable(),
   });
-  for (const { price: id, product, kind } of c.stripe.entries) {
+  for (const { price: id, product, kind, name } of c.stripe.entries) {
     const p = price.parse(await get("https://api.stripe.com/v1/prices/" + encodeURIComponent(id)));
     if (p.id !== id || !p.active || p.livemode !== live)
       throw new Error("Invalid Stripe price or mode: " + id);
     if (p.product !== product) throw new Error("Stripe price " + id + " does not belong to " + product);
     if (
-      kind === "subscription"
-        ? p.type !== "recurring" || p.recurring?.interval !== "month" || p.recurring.interval_count !== 1
-        : p.type !== "one_time"
+      kind === "pack"
+        ? p.type !== "one_time"
+        : p.type !== "recurring" ||
+          !validInterval(p.recurring, kind === "subscription" ? c.allowances[name] : 0)
     )
       throw new Error("Wrong Stripe price type or interval: " + id);
   }

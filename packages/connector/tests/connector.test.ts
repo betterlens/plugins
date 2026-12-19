@@ -1,7 +1,9 @@
-import { expect, spyOn, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
+import { expect, onTestFinished, setSystemTime, spyOn, test } from "bun:test";
 import { organization } from "better-auth/plugins";
 import { connector } from "../src/index.js";
 import { billing } from "../../billing/src/index.js";
+import { waitlist } from "../../waitlist/src/index.js";
 import { clock, setup, token, sessionStorage } from "../../../tests/helpers.js";
 const key = "test-only-connector-key-exclusive-1234";
 const headers = { authorization: "Bearer " + key };
@@ -26,6 +28,8 @@ test("only the dedicated key grants read access, even to a signed-in user", asyn
     "sessions",
     "organizations",
     "organizations/org/members",
+    "waitlist",
+    "waitlist/overview",
     "billing",
     "billing/subscriptions",
     "billing/credits",
@@ -45,6 +49,7 @@ test("only the dedicated key grants read access, even to a signed-in user", asyn
     nameSearch: false,
     sessions: true,
     organizations: false,
+    waitlist: false,
     plans: false,
     licenses: false,
     credits: false,
@@ -65,8 +70,68 @@ test("only the dedicated key grants read access, even to a signed-in user", asyn
     "billing/subscriptions?page=99999",
     "billing/licenses?before=a&after=b",
     "billing/licenses?before=",
+    "billing/licenses?limit=500",
+    "billing/licenses?offset=900",
+    "billing/licenses?userId=",
+    "billing/licenses?search=anything",
   ])
     expect((await get(path)).status).toBe(400);
+});
+
+test("waitlist requires both the plugin and explicit connector opt-in", async () => {
+  for (const plugins of [
+    [connector({ apiKey: key }), waitlist()],
+    [connector({ apiKey: key, waitlist: true })],
+  ]) {
+    const { request } = await setup(plugins);
+    const get = (path: string) => request(base + path, undefined, headers);
+    expect((await (await get("features")).json()).waitlist).toBe(false);
+    expect((await get("waitlist")).status).toBe(404);
+    expect((await get("waitlist/overview")).status).toBe(404);
+  }
+});
+
+test("waitlist reads are authorized, paginated and independent of user signups", async () => {
+  const { request, adapter } = await setup([waitlist(), connector({ apiKey: key, waitlist: true })]);
+  const get = (path: string) => request(base + path, undefined, headers);
+  expect((await (await get("features")).json()).waitlist).toBe(true);
+  for (const path of ["waitlist", "waitlist/overview"]) {
+    expect((await request(base + path)).status).toBe(401);
+    expect((await request(base + path, {}, headers)).ok).toBe(false);
+  }
+  await request("/waitlist/join", { email: "a@example.org", locale: "fr" });
+  for (const [email, days] of [
+    ["c@example.org", 40],
+    ["b@example.org", 10],
+  ] as const) {
+    await adapter.create({
+      model: "waitlist",
+      data: { email, createdAt: new Date(Date.now() - days * 86400000) },
+    });
+  }
+  const writes = spyOn(adapter, "create");
+  const page = await get("waitlist?limit=2");
+  expect(page.headers.get("cache-control")).toContain("no-store");
+  expect(await page.json()).toEqual({
+    items: [
+      { email: "a@example.org", locale: "fr", createdAt: expect.any(String) },
+      { email: "b@example.org", locale: null, createdAt: expect.any(String) },
+    ],
+    hasMore: true,
+  });
+  expect(await (await get("waitlist?page=2&limit=2")).json()).toEqual({
+    items: [{ email: "c@example.org", locale: null, createdAt: expect.any(String) }],
+    hasMore: false,
+  });
+  expect((await get("waitlist?limit=101")).status).toBe(400);
+  expect(await (await get("waitlist/overview")).json()).toEqual({
+    asOf: expect.any(String),
+    total: 3,
+    new7: 1,
+    new30: 2,
+  });
+  expect((await (await get("overview")).json()).users).toBe(0);
+  expect(writes).not.toHaveBeenCalled();
 });
 
 test("name searches are explicit, bounded and never sort, count or page through matches", async () => {
@@ -359,6 +424,27 @@ const stripe = {
   returnUrl: "https://example.org",
 };
 
+const signing = {
+  product: "desktop",
+  privateKey: generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
+};
+
+function licenseRow(userId: string, id: string, license = "desktop", status = "active") {
+  return {
+    userId,
+    license,
+    status,
+    expiresAt: new Date("2099-01-01T00:00:00Z"),
+    subscriptionId: "PRIVATE-" + id,
+    codeHash: "PRIVATE-" + id,
+    encryptedCode: "PRIVATE",
+    fingerprint: "PRIVATE",
+    deviceName: "PRIVATE",
+    revision: "PRIVATE",
+    cancelAtPeriodEnd: false,
+  };
+}
+
 function licensePlugin() {
   return billing({
     catalog: {
@@ -367,6 +453,7 @@ function licensePlugin() {
         team: { stripe: { product: "prod_team", price: "team" } },
       },
     },
+    licenses: signing,
     providers: { stripe },
   });
 }
@@ -379,6 +466,7 @@ test("Stripe customers with only packs, licenses or an open checkout are not sub
       packs: { small: { credits: 10, stripe: { product: "prod_pack", price: "pack" } } },
       licenses: { desktop: { stripe: { product: "prod_year", price: "year" } } },
     },
+    licenses: signing,
     providers: { stripe },
     credits: { now: time.now },
   });
@@ -392,8 +480,8 @@ test("Stripe customers with only packs, licenses or an open checkout are not sub
   }
   await bill.credits.purchase(pack.id, "pack", 10);
   await adapter.create({
-    model: "billingLicensePayments",
-    data: { userId: license.id, license: "desktop", paidAt: time.now(), refunded: false, reference: "year" },
+    model: "billingLicenses",
+    data: licenseRow(license.id, "year"),
   });
   expect((await read("/credits")).items[0].userId).toBe(pack.id);
   expect((await read("/licenses")).items[0].userId).toBe(license.id);
@@ -424,20 +512,14 @@ test("license-only projects show active licenses without payment references or e
   expect(await read("billing")).toEqual({ wallets: null, activeSubscriptions: null });
   const path = "billing?userId=" + id;
   expect((await read(path)).licenses).toEqual([]);
-  const paidAt = new Date(Date.now() - 24 * 3600000);
+  const expiresAt = "2099-01-01T00:00:00.000Z";
   for (const license of ["desktop", "team"]) {
     await adapter.create({
-      model: "billingLicensePayments",
-      data: {
-        userId: id,
-        license,
-        reference: "PRIVATE-" + license,
-        paidAt,
-        refunded: license === "team",
-      },
+      model: "billingLicenses",
+      forceAllowId: true,
+      data: { id: license, ...licenseRow(id, license, license, license === "team" ? "refunded" : "active") },
     });
   }
-  const license = await plugin.licenses.get(id, "desktop");
   const result = await read(path);
   expect(result).toEqual({
     plan: null,
@@ -445,19 +527,19 @@ test("license-only projects show active licenses without payment references or e
     expiresAt: null,
     conflict: null,
     credits: null,
-    licenses: [{ license: "desktop", expiresAt: license!.expiresAt.toISOString() }],
+    licenses: [{ license: "desktop", expiresAt }],
   });
   expect((await request(base + "billing?userId=missing", undefined, headers)).status).toBe(404);
   const directory = await read("billing/licenses");
   expect(directory.items[0].licenses).toEqual([
-    { license: "desktop", expiresAt: license!.expiresAt.toISOString(), status: "active" },
-    { license: "team", expiresAt: null, status: "refunded" },
+    { id: "desktop", license: "desktop", expiresAt, status: "active" },
+    { id: "team", license: "team", expiresAt, status: "refunded" },
   ]);
   expect(JSON.stringify(directory)).not.toContain("PRIVATE");
   await adapter.updateMany({
-    model: "billingLicensePayments",
+    model: "billingLicenses",
     where: [{ field: "userId", value: id }],
-    update: { paidAt: new Date("2020-01-01T00:00:00Z") },
+    update: { expiresAt: new Date("2021-01-01T00:00:00Z") },
   });
   expect((await read("billing/licenses")).items[0].licenses[0]).toMatchObject({
     status: "expired",
@@ -531,51 +613,87 @@ test("billing pages use two bounded reads, including reverse pagination and expi
   expect(counts).not.toHaveBeenCalled();
 });
 
-test("a license page never splits a renewal or counts a refunded year", async () => {
-  const bill = licensePlugin();
-  const { adapter, request } = await setup([bill, connector({ apiKey: key, billing: true })]);
-  const now = new Date();
-  for (const id of ["a", "b"]) {
-    await adapter.create({
-      model: "user",
-      forceAllowId: true,
-      data: { id, email: id + "@example.org", name: id, emailVerified: true, createdAt: now, updatedAt: now },
-    });
-    for (let i = 0; i < (id === "a" ? 99 : 3); i++) {
-      await adapter.create({
-        model: "billingLicensePayments",
-        data: {
-          userId: id,
-          license: "desktop",
-          paidAt: new Date(+now - i * 86400000),
-          refunded: i === 1,
-          reference: id + i,
-        },
-      });
-    }
-  }
-  const read = async (q = "") => (await request(base + "billing/licenses" + q, undefined, headers)).json();
-  const first = await read();
-  expect(first.items).toHaveLength(1);
-  expect(first.next).toBe("a");
-  const last = await read("?after=a");
-  expect(last.items[0].licenses).toEqual([
-    {
-      license: "desktop",
-      status: "active",
-      expiresAt: (await bill.licenses.get("b", "desktop"))!.expiresAt.toISOString(),
-    },
+test("license cursors cover large owners with two bounded reads and no counts or writes", async () => {
+  const { adapter, request, user } = await setup([
+    licensePlugin(),
+    connector({ apiKey: key, billing: true }),
   ]);
-  expect(await read("?before=b")).toEqual(first);
-  for (const reference of ["extra-1", "extra-2"]) {
+  const owner = await user();
+  const other = await user("second@example.org");
+  for (let i = 0; i < 104; i++) {
+    const id = "license-" + String(i).padStart(3, "0");
     await adapter.create({
-      model: "billingLicensePayments",
-      data: { userId: "a", license: "desktop", paidAt: now, refunded: false, reference },
+      model: "billingLicenses",
+      forceAllowId: true,
+      data: {
+        id,
+        ...licenseRow(i === 1 ? other.id : owner.id, id, "desktop", i === 0 ? "active" : "canceled"),
+      },
     });
   }
-  const overflow = await read();
-  expect(overflow.items[0].licenses).toBeNull();
-  expect(await read("?after=" + overflow.next)).toEqual(last);
+  const reads = spyOn(adapter, "findMany");
+  const counts = spyOn(adapter, "count");
+  const single = spyOn(adapter, "findOne");
+  const writes = spyOn(adapter, "updateMany");
+  const path = base + "billing/licenses";
+  const get = (query: string) => request(path + query, undefined, headers);
+  expect((await request(path, undefined, {})).status).toBe(401);
+  expect((await get("?before=x&after=y")).status).toBe(400);
+  expect(reads).not.toHaveBeenCalled();
+  async function read(query: string) {
+    reads.mockClear();
+    const response = await get(query);
+    expect(response.status).toBe(200);
+    expect(reads).toHaveBeenCalledTimes(2);
+    const [licenses, profiles] = reads.mock.calls;
+    expect(licenses![0]).toMatchObject({
+      model: "billingLicenses",
+      limit: 26,
+      select: ["id", "userId", "license", "status", "expiresAt"],
+    });
+    expect(licenses![0].offset).toBeUndefined();
+    expect(profiles![0].model).toBe("user");
+    expect(profiles![0].limit).toBeLessThanOrEqual(25);
+    const body = await response.json();
+    expect(JSON.stringify(body)).not.toContain("PRIVATE");
+    return body;
+  }
+  const first = await read("");
+  expect(first.items).toHaveLength(2);
+  expect(first.next).toBe("license-024");
+  const second = await read("?after=" + first.next);
+  expect(await read("?before=" + second.previous)).toEqual(first);
+  const seen = new Set<string>();
+  let after = "";
+  for (let page = 0; page < 5; page++) {
+    const result = await read("?userId=" + owner.id + after);
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0].userId).toBe(owner.id);
+    for (const row of result.items[0].licenses) seen.add(row.id);
+    if (!result.next) break;
+    after = "&after=" + result.next;
+  }
+  expect(seen.size).toBe(103);
+  expect(seen.has("license-001")).toBe(false);
+  expect(single).not.toHaveBeenCalled();
+  expect(counts).not.toHaveBeenCalled();
+  expect(writes).not.toHaveBeenCalled();
+  const profile = await request(base + "billing?userId=" + owner.id, undefined, headers);
+  expect((await profile.json()).licenses).toHaveLength(1);
+});
+
+test("billing reads share a per-instance limit before hitting the database", async () => {
+  const { adapter, request } = await setup([licensePlugin(), connector({ apiKey: key, billing: true })]);
+  const reads = spyOn(adapter, "findMany");
+  const start = Date.now();
+  onTestFinished(() => setSystemTime());
+  setSystemTime(start);
+  const read = () => request(base + "billing/licenses", undefined, headers);
+  for (let i = 0; i < 15; i++) expect((await read()).status).toBe(200);
+  expect((await read()).status).toBe(429);
+  expect(reads).toHaveBeenCalledTimes(15);
+  setSystemTime(start + 1000);
+  expect((await read()).status).toBe(200);
 });
 
 test("a busy connector rejects excess reads and releases slots on completion", async () => {

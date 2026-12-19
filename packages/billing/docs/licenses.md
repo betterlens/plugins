@@ -1,17 +1,17 @@
-# Annual account licenses
+# Recurring device licenses
 
-One Stripe payment gives a Better Auth account one calendar year of access. The customer renews explicitly. A license works on its own without a subscription or wallet.
+Each Stripe subscription buys one license for one device. An account can buy several copies of the same license and keep a separate SaaS plan. Only the SaaS plan affects the account's plan and credit allowance.
 
-## Set up the server
+## Server setup
 
-Copy the [license catalog](../examples/licenses.toml) to `billing.toml`. Replace the sample IDs with your Stripe product and one-time price.
+Set a recurring Stripe price in [billing.toml](../examples/licenses.toml). The price determines the renewal interval, for example monthly, quarterly or yearly. Use distinct Stripe products for separate offers. A subscription and a license may share a catalog name.
 
 ~~~toml
 [licenses.pro]
 stripe = { product = "prod_license_pro", price = "price_pro_annual" }
 ~~~
 
-Use the [Stripe settings](providers.md#stripe) from your server. Register the plugin, apply the [database setup](providers.md#database) and configure the [Stripe webhook](providers.md#stripe-webhook).
+Add a dedicated Ed25519 signing key in PEM format. Keep the private key on the server and bundle only the public key in the desktop app. The product identifies the application in the certificate.
 
 ~~~ts
 import { billing } from "@betterlens/billing";
@@ -20,45 +20,47 @@ import catalog from "./billing.toml";
 import { database } from "./database.js";
 import { stripe } from "./stripe.js";
 
-export const payments = billing({ catalog, providers: { stripe } });
-export const auth = betterAuth({ database, plugins: [payments] });
-~~~
-
-## Buy, read and renew
-
-Send `POST /api/auth/stripe/checkout` with the signed-in user's session and redirect to the returned `url`.
-
-| Action | JSON body |
-| --- | --- |
-| Buy a first license or replace an expired one | `{ "license": "pro" }` |
-| Renew an active license | `{ "license": "pro", "renew": "2027-12-01T10:00:00.000Z" }` |
-
-Read the current license from the server with `await payments.licenses.get(userId)` or from the signed-in app with `GET /api/auth/licenses/get`. The result is `{ userId, license, expiresAt }` or `null`. Reads use the local database. If you sell multiple licenses, pass the name to `get(userId, "pro")` or use `?license=pro`.
-
-For renewal, send the exact current expiry in UTC using `expiresAt.toISOString()` on the server. If checkout returns `409 LICENSE_CHANGED`, reload the license before offering another purchase.
-
-## Payment and refund rules
-
-- A purchase adds one UTC calendar year from the later of payment or current expiry. A February 29 expiry becomes February 28 in a non-leap year.
-- Subscriptions and licenses share a [five-minute checkout reservation](subscriptions.md#after-checkout). A duplicate webhook adds no extra year.
-- If the webhook is missing, retrying checkout checks the original Stripe session. A confirmed payment counts once using the charge creation time. An unresolved payment blocks another charge.
-- A full refund removes that purchase and recalculates the expiry. A partial refund leaves the license active. A reversal restores only the original payment.
-
-## Offline verification
-
-For offline access, enable signing to the same server registration. Keep the dedicated Ed25519 PEM private key on the server. The `product` below identifies your application in the certificate. It is independent of the Stripe product ID.
-
-~~~ts
 export const payments = billing({
   catalog,
   providers: { stripe },
   licenses: { product: "desktop-app", privateKey: Bun.env.LICENSE_PRIVATE_KEY! },
 });
+export const auth = betterAuth({ database, plugins: [payments] });
 ~~~
 
-Only active licenses can be signed. The signed-in app requests `GET /api/auth/licenses/certificate` and receives `{ token }`. For multiple licenses, append `?license=pro`. The server equivalent is `await payments.licenses.issue(userId, "pro")`.
+Apply [Better Auth migrations](providers.md#database), register the [Stripe webhook](providers.md#stripe-webhook) and enable the Stripe customer portal for managing subscriptions. The plugin uses `billingLicenses`. Previous one-time payments and account certificates have no migration or compatibility path in this version.
 
-In the desktop app, pin the public key and use the expected account ID from the app's sign-in state.
+## Buy and manage
+
+Use the signed-in Better Auth session for these requests.
+
+| Action | Request |
+| --- | --- |
+| Buy another copy | `POST /api/auth/stripe/checkout` with `{ "license": "pro" }` |
+| List this account's licenses | `GET /api/auth/licenses/list` |
+| Manage billing | `POST /api/auth/stripe/portal` with `{}` |
+
+Redirect the browser to the returned `url` for checkout or the portal. A new purchase creates a separate subscription. Stripe renews existing subscriptions automatically. A repeated open checkout returns the same link. If checkout recovery reports `409 LICENSE_CHECKOUT_COMPLETED`, reload the list before offering another purchase.
+
+Use `client.licenses.list()` in the web account page or `await payments.licenses.list(userId)` on a trusted server. The list returns `items` and an optional `next` cursor. Pass it as `?after=...` for the next 50 entries. Each entry contains an ID, license name, status, expiry, cancellation flag, activation flag, optional device name and the code while active. Display the code privately to its owner. The plugin sends no email.
+
+The plugin encrypts codes with Better Auth's secret configuration and indexes a hash for activation. Preserve the decryption keys when rotating secrets. Keep codes, fingerprints and certificates out of logs. The read-only connector shares only license IDs, names, statuses and expiries with the dashboard.
+
+## Activate and refresh
+
+The desktop app sends a public `POST /api/auth/licenses/activate` over HTTPS. The code authorizes the request. The app supplies a stable fingerprint as 64 lowercase hex characters and an optional device label.
+
+~~~json
+{
+  "code": "example0123456789abcdefghijklmno",
+  "fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "deviceName": "Laptop"
+}
+~~~
+
+The first successful request binds the fingerprint. Repeating the request on the same device returns a new signed `{ token }` for the current paid period. A different fingerprint, invalid code or inactive license returns HTTP 403. Each plugin instance accepts up to 100 activation attempts per rolling minute with four in flight. Excess requests receive HTTP 429 before a license lookup. The Better Auth rate-limit rule allows ten attempts per IP per minute. Enable rate limiting and configure trusted proxy headers in the host.
+
+## Offline verification
 
 ~~~ts
 import { verifyLicense } from "@betterlens/billing";
@@ -66,12 +68,14 @@ import { verifyLicense } from "@betterlens/billing";
 const license = await verifyLicense(token, {
   publicKey: pinnedPublicKey,
   product: "desktop-app",
-  userId: expectedUserId,
+  fingerprint: localFingerprint,
 });
 ~~~
 
-Verification checks the signed JWT's type (`betterlens-license+jwt`), EdDSA signature, application (`aud`), user (`sub`) and expiry (`exp`). Check the returned `license` name before granting access to a particular edition.
+Verification checks the Ed25519 signature, certificate type, product, device fingerprint and expiry. The subject is the license ID. Check the returned `license` name before granting edition-specific features. A client-supplied fingerprint provides basic copy protection and can be spoofed.
 
-The certificate belongs to an account and can be used on multiple devices. An offline app learns of a refund only when it contacts the server again. A previously issued certificate can remain valid until its expiry.
+Renewal keeps the code and fingerprint. Repeat activation after payment to refresh the offline certificate. Scheduled cancellation caps expiry at the earlier of the cancellation date and the paid period end. A full refund of the current invoice or an inactive subscription blocks new certificates. An existing offline certificate remains usable until its signed expiry.
+
+The supported purchase is a single recurring item of quantity one, with a positive charge for the license after discounts, a paid invoice and one successful Stripe payment intent. Trials, unpaid invoices and zero-cost periods do not issue certificates.
 
 [Back to setup](../README.md)

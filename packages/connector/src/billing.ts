@@ -10,7 +10,8 @@ type Plan = {
 };
 type Credits = { periodCredits: number; permanentCredits: number; reservedCredits: number };
 type Wallet = Credits & { periodExpiresAt: Date | null };
-type Receipt = { license: string; paidAt: Date | null; refunded: boolean };
+type License = { license: string; status: string; expiresAt: Date };
+const licenseModel = "billingLicenses";
 
 /* Billing owns the rules. Both the directory and the profile project the same stored fields. */
 export interface BillingViews {
@@ -20,8 +21,8 @@ export interface BillingViews {
   };
   credits?: (row: Wallet) => Credits & { available: number };
   licenses?: {
-    active(id: string): Promise<{ license: string; expiresAt: Date }[]>;
-    history(rows: Receipt[]): { license: string; expiresAt: Date | null; status: string }[];
+    project(row: License): License;
+    active(): Where;
   };
 }
 
@@ -72,12 +73,22 @@ export async function billingSnapshot(db: Reader, views?: BillingViews, id?: str
       })
     : null;
   const wallet = views.credits && (await db.findOne<Wallet>({ ...wallets, where }));
-  const active = await views.licenses?.active(id);
+  const active =
+    views.licenses &&
+    (await db.findMany<Pick<License, "license" | "expiresAt">>({
+      model: licenseModel,
+      select: ["license", "expiresAt"],
+      where: [...where, ...views.licenses.active()],
+      limit: profileLimit + 1,
+    }));
   return {
     ...plan(views.subscription?.project(account)),
     conflict: account?.subscriptionConflict ?? null,
     credits: wallet && views.credits ? credits(views.credits(wallet)) : null,
-    licenses: active?.map(({ license, expiresAt }) => ({ license, expiresAt })) ?? null,
+    licenses:
+      active && active.length <= profileLimit
+        ? active.map(({ license, expiresAt }) => ({ license, expiresAt }))
+        : null,
   };
 }
 
@@ -90,34 +101,45 @@ const cursor = z
 export const billingPage = z
   .strictObject({ before: cursor.optional(), after: cursor.optional() })
   .refine(({ before, after }) => !(before && after));
+export const licensePage = billingPage.safeExtend({ userId: cursor.optional() });
 type Page = z.output<typeof billingPage>;
 type Owner = { userId: string };
 const pageSize = 25;
-const receiptLimit = 100;
+const profileLimit = 100;
 
-function range({ before, after }: Page, filters: Where = []) {
-  const operator = before ? "lt" : after ? "gt" : "ne";
-  const sortBy = { field: "userId", direction: before ? "desc" : "asc" } as const;
+function range({ before, after }: Page, filters: Where = [], field = "userId") {
+  const where = [...filters];
+  if (before) where.push({ field, operator: "lt", value: before });
+  if (after) where.push({ field, operator: "gt", value: after });
   return {
-    where: [...filters, { field: "userId", operator, value: before ?? after ?? null } as const],
-    sortBy,
+    where,
+    sortBy: { field, direction: before ? "desc" : "asc" } as const,
     limit: pageSize + 1,
   };
 }
 
-async function page<T extends Owner>(db: Reader, q: Page, rows: T[], more = rows.length > pageSize) {
+function paginate<T>(q: Page, rows: T[], key: (row: T) => string) {
+  const more = rows.length > pageSize;
   const batch = rows.slice(0, pageSize);
   if (q.before) batch.reverse();
-  const profiles = await people(db, batch);
-  const items = batch.map((row) => {
+  return {
+    batch,
+    previous: batch.length && (q.after || (q.before && more)) ? key(batch[0]!) : undefined,
+    next: batch.length && (q.before || more) ? key(batch.at(-1)!) : undefined,
+  };
+}
+
+async function withPeople<T extends Owner>(db: Reader, rows: T[]) {
+  const profiles = await people(db, rows);
+  return rows.map((row) => {
     const user = profiles.get(row.userId);
     return { ...row, name: user?.name, email: user?.email };
   });
-  return {
-    items,
-    previous: q.after || (q.before && more) ? items[0]?.userId : undefined,
-    next: q.before || more ? items.at(-1)?.userId : undefined,
-  };
+}
+
+async function page<T extends Owner>(db: Reader, q: Page, rows: T[]) {
+  const { batch, ...links } = paginate(q, rows, (row) => row.userId);
+  return { items: await withPeople(db, batch), ...links };
 }
 
 export async function subscriptions(db: Reader, views: BillingViews | undefined, q: Page) {
@@ -141,23 +163,20 @@ export async function balances(db: Reader, views: BillingViews | undefined, q: P
   );
 }
 
-/* Keep each owner's renewals together. The last owner may straddle the read limit,
- * so start that owner again on the next page instead of guessing an expiry. */
-export async function licenses(db: Reader, views: BillingViews | undefined, q: Page) {
+/* Page by license before grouping owners. An account can span any number of pages. */
+export async function licenses(db: Reader, views: BillingViews | undefined, q: z.output<typeof licensePage>) {
   const view = views?.licenses;
   if (!view) throw new APIError("NOT_FOUND");
-  const receipts = await db.findMany<Receipt & Owner>({
-    model: "billingLicensePayments",
-    select: ["userId", "license", "paidAt", "refunded"],
-    ...range(q),
-    limit: receiptLimit + 1,
+  const filters = q.userId ? [{ field: "userId", value: q.userId }] : [];
+  const rows = await db.findMany<License & Owner & { id: string }>({
+    model: licenseModel,
+    select: ["id", "userId", "license", "status", "expiresAt"],
+    ...range(q, filters, "id"),
   });
-  const groups = [...Map.groupBy(receipts, (row) => row.userId)];
-  const full = receipts.length > receiptLimit;
-  if (full && groups.length > 1) groups.pop();
-  const rows = groups.slice(0, pageSize).map(([userId, payments]) => ({
+  const { batch, ...links } = paginate(q, rows, (row) => row.id);
+  const owners = [...Map.groupBy(batch, (row) => row.userId)].map(([userId, entries]) => ({
     userId,
-    licenses: payments.length > receiptLimit ? null : view.history(payments),
+    licenses: entries.map((row) => ({ id: row.id, ...view.project(row) })),
   }));
-  return page(db, q, rows, full || groups.length > pageSize);
+  return { items: await withPeople(db, owners), ...links };
 }

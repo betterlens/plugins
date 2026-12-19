@@ -2,8 +2,9 @@ import { createPrivateKey, createPublicKey } from "node:crypto";
 import { jwtVerify, SignJWT } from "jose";
 
 export interface License {
-  userId: string;
+  id: string;
   license: string;
+  fingerprint: string;
   expiresAt: Date;
 }
 
@@ -18,30 +19,35 @@ export function signer({ product, privateKey }: SigningOptions) {
   const key = createPrivateKey(privateKey);
   if (!product.trim() || key.asymmetricKeyType !== "ed25519")
     throw new Error("Expected product and Ed25519 signing key");
-  return ({ userId, license, expiresAt }: License) =>
-    new SignJWT({ license })
+  return ({ id, license, fingerprint, expiresAt }: License) =>
+    new SignJWT({ license, fingerprint })
       .setProtectedHeader({ alg: "EdDSA", typ })
       .setAudience(product)
-      .setSubject(userId)
+      .setSubject(id)
       .setExpirationTime(Math.floor(+expiresAt / 1000))
       .sign(key);
 }
 
-// The offline client pins its own public key, product and authenticated account.
+// The desktop app supplies its own fingerprint and pins the product and public key.
 export async function verifyLicense(
   token: string,
-  expected: { publicKey: string; product: string; userId: string },
+  expected: { publicKey: string; product: string; fingerprint: string },
 ): Promise<License> {
   const key = createPublicKey(expected.publicKey);
-  if (!expected.product || !expected.userId || key.asymmetricKeyType !== "ed25519")
+  if (!expected.product || !expected.fingerprint || key.asymmetricKeyType !== "ed25519")
     throw new Error("Invalid license verifier");
   const { payload } = await jwtVerify(token, key, {
     algorithms: ["EdDSA"],
     typ,
     audience: expected.product,
-    subject: expected.userId,
-    requiredClaims: ["exp"],
+    requiredClaims: ["sub", "exp"],
   });
-  if (typeof payload.license !== "string" || !payload.license) throw new Error("Invalid license");
-  return { userId: expected.userId, license: payload.license, expiresAt: new Date(payload.exp! * 1000) };
+  if (!payload.sub || typeof payload.license !== "string" || payload.fingerprint !== expected.fingerprint)
+    throw new Error("Invalid license");
+  return {
+    id: payload.sub,
+    license: payload.license,
+    fingerprint: expected.fingerprint,
+    expiresAt: new Date(payload.exp! * 1000),
+  };
 }

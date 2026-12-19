@@ -30,6 +30,16 @@ type Entry = {
 };
 type MobileProduct = { id: string; store: "app_store" | "play_store" };
 
+// Only plans with a monthly credit allowance require a one-month Stripe price.
+export function validInterval(recurring: { interval: string; interval_count: number } | null, credits = 0) {
+  return (
+    !!recurring &&
+    Number.isSafeInteger(recurring.interval_count) &&
+    recurring.interval_count > 0 &&
+    (credits === 0 || (recurring.interval === "month" && recurring.interval_count === 1))
+  );
+}
+
 export function storeKey(store: string, id: string) {
   return store.toLowerCase() + ":" + id;
 }

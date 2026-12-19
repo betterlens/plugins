@@ -1,5 +1,6 @@
 import type Stripe from "stripe";
 import type { DBAdapter } from "better-auth";
+import { validInterval } from "../../catalog.js";
 import { identifier } from "../../credits/schema.js";
 import { accountKey } from "../../accounts.js";
 import type { PlanSnapshot } from "../../subscriptions/index.js";
@@ -7,6 +8,12 @@ import type { StripeOptions } from "./index.js";
 
 export function stripeId(value: string | { id: string } | null | undefined) {
   return typeof value === "string" ? value : value?.id;
+}
+
+// A paid invoice can also contain free items. Check each line after discounts.
+export function positiveLine(line: Stripe.InvoiceLineItem) {
+  const discount = line.discount_amounts?.reduce((sum, d) => sum + d.amount, 0) ?? 0;
+  return line.amount > discount;
 }
 
 export function periodId(subscriptionId: string, start: number) {
@@ -41,9 +48,10 @@ export async function subscription<P extends string>(
 ): Promise<PlanSnapshot<P> | null> {
   const page = await client.subscriptions.list({ customer, limit: 100 });
   if (page.has_more) throw new Error("Too many Stripe subscriptions");
-  const open = page.data.filter((s) => s.status !== "canceled" && s.status !== "incomplete_expired");
-  if (open.some((s) => s.livemode !== live || stripeId(s.customer) !== customer))
+  const candidates = page.data.filter((s) => s.status !== "canceled" && s.status !== "incomplete_expired");
+  if (candidates.some((s) => s.livemode !== live || stripeId(s.customer) !== customer))
     throw new Error("Unexpected Stripe subscription");
+  const open = candidates.filter((s) => !licenseOffer(s, catalog));
   if (!open.length) return null;
 
   const active = open.filter((s) => s.status === "active" || s.status === "trialing");
@@ -54,11 +62,9 @@ export async function subscription<P extends string>(
   const sub = current ?? (active.length === 1 ? active[0] : undefined);
   if (!sub) return { blocked: "web", conflict: active.length > 1 ? "web" : undefined };
   const { item, plan } = planItem(sub, catalog.stripe.products);
-  const interval = item.price.recurring;
-  if (interval?.interval !== "month" || interval.interval_count !== 1)
-    throw new Error("Expected a monthly Stripe subscription");
-  const end = item.current_period_end;
-  const expiresAt = new Date(Math.min(end, sub.cancel_at ?? end) * 1000);
+  if (!validInterval(item.price.recurring, catalog.allowances[plan]))
+    throw new Error("Unexpected Stripe plan interval");
+  const expiresAt = subscriptionExpiry(sub, item);
   // A stale period deadline does not confirm the end of an open Stripe subscription.
   if (expiresAt <= now()) return { blocked: "web", conflict: active.length > 1 ? "web" : undefined };
   return {
@@ -69,6 +75,34 @@ export async function subscription<P extends string>(
     expiresAt,
     period: sub.status === "active" ? { id: periodId(sub.id, item.current_period_start) } : undefined,
   };
+}
+
+export function subscriptionExpiry(sub: Stripe.Subscription, item: Stripe.SubscriptionItem) {
+  const end = item.current_period_end;
+  if (!Number.isSafeInteger(end) || end <= item.current_period_start)
+    throw new Error("Invalid Stripe subscription period");
+  return new Date(Math.min(end, sub.cancel_at ?? end) * 1000);
+}
+
+export function licenseOffer<P extends string>(
+  sub: Stripe.Subscription,
+  catalog: StripeOptions<P>["catalog"],
+) {
+  if (!catalog.licenseNames.length) return;
+  const items = sub.items.data;
+  const offer = catalog.stripe.entries.find(
+    (entry) =>
+      entry.kind === "license" && items.some((item) => stripeId(item.price.product) === entry.product),
+  );
+  if (
+    offer &&
+    (sub.items.has_more ||
+      items.length !== 1 ||
+      items[0]!.quantity !== 1 ||
+      !validInterval(items[0]!.price.recurring))
+  )
+    throw new Error("Expected one recurring license per subscription");
+  return offer;
 }
 
 function planItem<P extends string>(sub: Stripe.Subscription, products: Record<string, P>) {

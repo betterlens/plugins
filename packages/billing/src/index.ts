@@ -70,8 +70,7 @@ type Routes<O extends BillingOptions, C = O["catalog"]> =
   | (C extends WithPlans ? "getSubscription" | "refreshSubscription" : never)
   | (C extends WithPlans | WithLicenses ? "cancelCheckout" : never)
   | (O extends SubscriptionsOn<"revenuecat"> ? "beginCheckout" : never)
-  | (C extends WithLicenses ? "getLicense" : never)
-  | (O extends { licenses: SigningOptions } ? "licenseCertificate" : never)
+  | (C extends WithLicenses ? "listLicenses" | "activateLicense" : never)
   | (WalletEnabled<C> extends true ? keyof Credits["endpoints"] : never)
   | (O["providers"] extends { stripe: unknown } ? "stripeCheckout" | "stripePortal" | "stripeWebhook" : never)
   | (O["providers"] extends { revenuecat: unknown } ? "revenueCatWebhook" : never);
@@ -82,23 +81,21 @@ type Plugin<O extends BillingOptions> = ReturnType<typeof configure<O["catalog"]
 
 type BillingPlugin<O extends BillingOptions, P extends Plugin<O> = Plugin<O>> = Pick<
   P,
-  "id" | "schema" | "init" | "billingViews"
+  "id" | "schema" | "init" | "billingViews" | "rateLimit"
 > & {
   endpoints: Pick<Required<P["endpoints"]>, Routes<O>>;
   subscriptions: O["catalog"] extends WithPlans ? NonNullable<P["subscriptions"]> : undefined;
   claims: O["catalog"] extends WithPlans ? NonNullable<P["claims"]> : undefined;
   credits: Wallet<WalletEnabled<O["catalog"]>>;
-  licenses: O["catalog"] extends WithLicenses
-    ? O extends { licenses: SigningOptions }
-      ? Required<LicenseCommands>
-      : Pick<LicenseCommands, "get">
-    : undefined;
+  licenses: O["catalog"] extends WithLicenses ? LicenseCommands : undefined;
   stripe: O extends SubscriptionsOn<"stripe"> ? NonNullable<P["stripe"]> : undefined;
   revenuecat: O extends SubscriptionsOn<"revenuecat"> ? NonNullable<P["revenuecat"]> : undefined;
 };
 
 export function billing(options: CreditsOnly): ReturnType<typeof standalone>;
-export function billing<const O extends BillingOptions>(options: O & Channels): BillingPlugin<O>;
+export function billing<const O extends BillingOptions>(
+  options: O & Channels & (O["catalog"] extends WithLicenses ? { licenses: SigningOptions } : unknown),
+): BillingPlugin<O>;
 export function billing<const C extends Settings>(options: CreditsOnly | BillingOptions<C>) {
   if (Object.keys(options).some((key) => !["catalog", "providers", "credits", "licenses"].includes(key)))
     throw new Error("Unknown billing option");

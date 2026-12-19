@@ -2,6 +2,7 @@ import type { DBAdapter } from "better-auth";
 import { APIError, createAuthEndpoint } from "better-auth/api";
 import type Stripe from "stripe";
 import type { StripeOptions } from "./index.js";
+import { syncLicense } from "./licenses.js";
 import { grantInvoice, grantPurchase, syncRefund } from "./payments.js";
 import { stripeId, subscription, userFor } from "./subscription.js";
 
@@ -14,33 +15,48 @@ async function handle<P extends string>(db: DBAdapter, options: StripeOptions<P>
     case "customer.subscription.deleted":
     case "customer.subscription.paused":
     case "customer.subscription.resumed": {
+      const sub = event.data.object;
+      if (await syncLicense(options, stripeId(sub.customer), sub.id)) return;
       if (!subscriptions) return;
       const { userId, customer } = await userFor(db, stripeId(event.data.object.customer));
       return subscriptions.sync(userId, "stripe", (currentId) => subscription(options, customer, currentId));
     }
 
-    // Only a paid invoice funds a subscription period.
-    case "invoice.paid":
+    case "invoice.paid": {
+      const invoice = event.data.object;
+      if (
+        await syncLicense(
+          options,
+          stripeId(invoice.customer),
+          stripeId(invoice.parent?.subscription_details?.subscription),
+        )
+      )
+        return;
       if (subscriptions && wallet) return grantInvoice(db, options, event.data.object);
       return;
+    }
 
     case "checkout.session.expired":
     case "checkout.session.async_payment_failed":
       if (subscriptions || licenses) await options.checkout.closeWeb(event.data.object.id);
       return;
 
-    // Packs and licenses can be paid immediately or asynchronously.
+    // A licensed subscription closes only its own checkout reservation.
     case "checkout.session.completed":
     case "checkout.session.async_payment_succeeded":
       if (event.data.object.mode === "subscription") {
+        const session = event.data.object;
+        if (await syncLicense(options, stripeId(session.customer), stripeId(session.subscription))) {
+          await options.checkout.closeWeb(session.id);
+          return;
+        }
         if (!subscriptions) return;
         const { userId, customer } = await userFor(db, stripeId(event.data.object.customer));
         return subscriptions.sync(userId, "stripe", (currentId) =>
           subscription(options, customer, currentId),
         );
       }
-      if (wallet || licenses)
-        return grantPurchase(db, options, event.data.object, new Date(event.created * 1000));
+      if (wallet) return grantPurchase(db, options, event.data.object, new Date(event.created * 1000));
       return;
 
     // Refunds and reversals share the charge's cumulative refunded amount.

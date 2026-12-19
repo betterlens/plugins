@@ -48,6 +48,7 @@ export function configure<const C extends Settings>(options: BillingOptions<C>) 
   );
   const { hasSubscriptions, hasCredits, licenseNames } = config;
   const hasLicenses = licenseNames.length > 0;
+  if (hasLicenses && !options.licenses) throw new Error("Licenses require certificate signing");
   if (options.licenses && !hasLicenses) throw new Error("Signing requires a license");
   if (options.credits && !hasCredits) throw new Error("No credit offers configured");
   if (options.credits && "initialCredits" in options.credits)
@@ -61,9 +62,9 @@ export function configure<const C extends Settings>(options: BillingOptions<C>) 
   const registered: RegisteredProviders<Plan<C>> = {};
   const checkout = checkouts(database, now, registered);
   const wallet = hasCredits ? credits(options.credits) : undefined;
-  const annual = hasLicenses ? licenses(database, licenseNames, now, options.licenses) : undefined;
+  const licensing = options.licenses && licenses(database, licenseNames, now, options.licenses);
   const subscriptions = hasSubscriptions ? plans(config, checkout, registered, now, wallet) : undefined;
-  const services = { database, now, catalog: config, checkout, wallet, licenses: annual, subscriptions };
+  const services = { database, now, catalog: config, checkout, wallet, licenses: licensing, subscriptions };
   const web = providers.stripe && stripe<C>(providers.stripe, services);
   const mobile = providers.revenuecat && revenuecat(providers.revenuecat, services);
   if (web) registered.stripe = web;
@@ -72,7 +73,8 @@ export function configure<const C extends Settings>(options: BillingOptions<C>) 
 
   const plugin = {
     id: "betterlens-billing" as const,
-    schema: { ...accountSchema(config), ...(wallet && schema), ...(annual && licenseSchema) },
+    schema: { ...accountSchema(config), ...(wallet && schema), ...(licensing && licenseSchema) },
+    rateLimit: licensing?.rateLimit,
     endpoints: {
       ...(subscriptions && {
         getSubscription: subscriptions.getSubscription,
@@ -81,7 +83,7 @@ export function configure<const C extends Settings>(options: BillingOptions<C>) 
       }),
       ...(locked && { cancelCheckout: checkout.cancelCheckout }),
       ...wallet?.endpoints,
-      ...annual?.endpoints,
+      ...licensing?.endpoints,
       ...web?.endpoints,
       ...mobile?.endpoints,
     },
@@ -89,17 +91,18 @@ export function configure<const C extends Settings>(options: BillingOptions<C>) 
       assertTransactional(ctx.adapter);
       if (db && db !== ctx.adapter) throw new Error("Create a billing instance per auth instance");
       db = ctx.adapter;
+      licensing?.bind(ctx.secretConfig);
       subscriptions?.bind(db, ctx.logger);
       wallet?.bind(db);
     },
   } satisfies BetterAuthPlugin;
   const api = {
     ...plugin,
-    billingViews: { subscription: subscriptions?.view, credits: wallet?.project, licenses: annual?.view },
+    billingViews: { subscription: subscriptions?.view, credits: wallet?.project, licenses: licensing?.view },
     subscriptions: subscriptions && { get: subscriptions.get },
     claims: subscriptions?.claims,
     credits: wallet?.commands,
-    licenses: annual?.commands,
+    licenses: licensing?.commands,
     stripe: web && subscriptions && { refresh: web.refresh },
     revenuecat: mobile && subscriptions && { refresh: mobile.refresh },
   };

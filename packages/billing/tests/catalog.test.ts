@@ -62,7 +62,8 @@ test("Stripe verification checks product ownership, active prices, mode and bill
       expect(url.startsWith("https://api.stripe.com/v1/prices/")).toBe(true);
       expect(init.headers).toEqual({ authorization: "Bearer test-only" });
       const id = url.split("/").pop();
-      const recurring = id === "monthly" ? { interval: "month", interval_count: 1 } : null;
+      const recurring =
+        id === "pack" ? null : { interval: id === "monthly" ? "month" : "year", interval_count: 1 };
       return Response.json({
         id,
         product: "prod_" + id,
@@ -182,7 +183,7 @@ test("mobile packs alone verify both stores without an entitlement or subscripti
   expect(count).toBe(2);
 });
 
-test("license verification rejects recurring prices", async () => {
+test("license verification rejects one-time prices", async () => {
   await expect(
     verifyCatalog(
       { billing: { licenses: stripe.licenses }, stripe: { secret_key: "test", live: false } },
@@ -192,8 +193,8 @@ test("license verification rejects recurring prices", async () => {
           product: "prod_license",
           active: true,
           livemode: false,
-          type: "recurring",
-          recurring: { interval: "year", interval_count: 1 },
+          type: "one_time",
+          recurring: null,
         }),
     ),
   ).rejects.toThrow("Wrong Stripe price");

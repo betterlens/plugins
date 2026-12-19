@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { BillingProvider } from "../checkout.js";
 import { accountKey, ensureAccount } from "../../accounts.js";
 import type { StripeOptions } from "./index.js";
-import { recoverLicense } from "./payments.js";
+import { syncLicense } from "./licenses.js";
 import { customerFor, stripeId } from "./subscription.js";
 
 export function webSession<P extends string>(options: StripeOptions<P>): BillingProvider["webSession"] {
@@ -14,22 +14,20 @@ export function webSession<P extends string>(options: StripeOptions<P>): Billing
     const sessionId = account.stripeCheckoutSessionId!;
     const license = account.checkoutPlatform === "license";
     const session = await client.checkout.sessions.retrieve(sessionId, {
-      expand: license ? ["line_items", "payment_intent.latest_charge"] : ["line_items"],
+      expand: ["line_items"],
     });
-    if (
-      session.livemode !== live ||
-      session.mode !== (license ? "payment" : "subscription") ||
-      session.id !== sessionId
-    )
+    if (session.livemode !== live || session.mode !== "subscription" || session.id !== sessionId)
       throw new Error("Unexpected Stripe Checkout session");
     if (session.status === "expired") return "closed";
     if (session.status === "complete") {
-      if (license) {
-        if (session.payment_status !== "paid") return "complete";
-        await recoverLicense(options, session, account.stripeCustomerId);
-        return "closed";
-      }
       const id = stripeId(session.subscription);
+      if (license) {
+        if (!id || !account.stripeCustomerId || stripeId(session.customer) !== account.stripeCustomerId)
+          throw new Error("Missing license checkout details");
+        if (!(await syncLicense(options, account.stripeCustomerId, id)))
+          throw new Error("Unexpected license subscription");
+        return "complete";
+      }
       if (id) {
         const subscription = await client.subscriptions.retrieve(id);
         if (subscription.status === "canceled" || subscription.status === "incomplete_expired")
@@ -53,7 +51,6 @@ export function checkout<C extends Settings>({
   client,
   catalog,
   checkout,
-  licenses,
   live,
   returnUrl,
 }: StripeOptions<Plan<C>>) {
@@ -62,7 +59,7 @@ export function checkout<C extends Settings>({
   const purchase = z.union([
     z.strictObject({ subscription: offer<"subscriptions">() }),
     z.strictObject({ pack: offer<"packs">(), quantity: z.int().positive().optional() }),
-    z.strictObject({ license: offer<"licenses">(), renew: z.iso.datetime().optional() }),
+    z.strictObject({ license: offer<"licenses">() }),
   ]);
 
   async function getOrCreateCustomer(db: DBAdapter, user: { id: string; email: string }) {
@@ -97,13 +94,9 @@ export function checkout<C extends Settings>({
         if (!offer) throw new APIError("BAD_REQUEST", { message: "Unknown billing product" });
         const user = ctx.context.session.user;
         const attempt =
-          "license" in input
-            ? await checkout.begin(user.id, "license", offer.price, () =>
-                licenses!.checkPurchase(user.id, input.license, input.renew),
-              )
-            : "subscription" in input
-              ? await checkout.begin(user.id, "web", offer.price)
-              : null;
+          kind === "pack"
+            ? null
+            : await checkout.begin(user.id, kind === "license" ? "license" : "web", offer.price);
         if (attempt && "url" in attempt) return ctx.json({ url: attempt.url });
         const cancel = new URL(returnUrl);
         if (attempt) cancel.searchParams.set("cancelCheckout", attempt.id);
@@ -112,7 +105,7 @@ export function checkout<C extends Settings>({
           const session = await client.checkout.sessions.create(
             {
               customer,
-              mode: kind === "subscription" ? "subscription" : "payment",
+              mode: kind === "pack" ? "payment" : "subscription",
               line_items: [{ price: offer.price, quantity: "pack" in input ? (input.quantity ?? 1) : 1 }],
               success_url: returnUrl,
               cancel_url: attempt ? cancel.href : returnUrl,

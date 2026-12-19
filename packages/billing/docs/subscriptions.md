@@ -1,4 +1,4 @@
-# Monthly subscriptions
+# Account subscriptions
 
 Each account has one effective plan. It starts on `free`. Set `credits = 0` for access alone or a positive monthly allowance for a paid plan. Packs work independently of the plan.
 
@@ -42,9 +42,9 @@ Both paths use the signed-in session. Webhooks still apply if the app never retu
 | User cancelled or payment definitively failed | Send `POST /api/auth/billing/cancel-checkout` with `{ "id": "…" }`. This releases the matching attempt and expires an open Stripe link. |
 | Network error or unknown outcome | Leave the reservation in place until the outcome is known. |
 
-Subscriptions and annual licenses share a **five-minute checkout reservation** per account. Retries preserve the deadline. The same open web offer can resume its Stripe URL after verification. An abandoned attempt can be replaced after the deadline and a fresh check. Packs skip the reservation.
+Account plans and [device licenses](licenses.md) share a **five-minute checkout reservation** per account. Retries preserve the deadline. The same open web offer can resume its Stripe URL after verification. An abandoned attempt can be replaced after the deadline and a fresh check. Packs skip the reservation.
 
-Before a subscription purchase, billing checks all configured providers. An outage can temporarily block checkout on another platform. Packs and licenses skip this cross-platform check.
+Before a subscription purchase, billing checks all configured providers. An outage can temporarily block checkout on another platform. Packs and licenses skip this cross-platform check. Licensed subscriptions stay separate from the account plan and do not participate in plan conflicts.
 
 | HTTP 409 code | What to do |
 | --- | --- |
@@ -65,7 +65,7 @@ Your app controls Better Auth session renewal, cookie caching and secondary stor
 
 | Situation | Stripe | RevenueCat |
 | --- | --- | --- |
-| Current access | One mapped active or trialing monthly subscription | Mapped product with the configured entitlement, excluding family sharing |
+| Current access | One mapped active or trialing account subscription | Mapped product with the configured entitlement, excluding family sharing |
 | Cancellation | Access ends at the earlier of scheduled cancellation and period end | Access lasts through effective expiry |
 | Billing issue | Paused or overdue subscriptions lose access but keep their ownership until resolved | A reported grace period can extend access |
 | Transfer | No transfer workflow | Refresh both accounts. Spending and receipts stay with the original wallet. |

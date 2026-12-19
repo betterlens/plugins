@@ -50,15 +50,20 @@ export function windowFor({ page, limit }: Pagination) {
   return { offset: (page - 1) * limit, limit: limit + 1 };
 }
 
-/* Counts stay in the database. Only the five latest profiles cross the adapter. */
-export async function overview(db: Reader, hasSessions: boolean) {
+/* Both registration summaries use the same UTC day boundaries. */
+export async function registrations(db: Reader, model: "user" | "waitlist") {
   const asOf = new Date();
   const day = Date.UTC(asOf.getUTCFullYear(), asOf.getUTCMonth(), asOf.getUTCDate());
   const signups = (days: number) =>
     db.count({
-      model: "user",
+      model,
       where: [{ field: "createdAt", operator: "gte", value: new Date(day - (days - 1) * 86_400_000) }],
     });
+  return { asOf, new7: await signups(7), new30: await signups(30), total: await db.count({ model }) };
+}
+
+export async function overview(db: Reader, hasSessions: boolean) {
+  const { total, ...counts } = await registrations(db, "user");
   const latest = await db.findMany<User>({
     model: "user",
     select: profile,
@@ -66,12 +71,27 @@ export async function overview(db: Reader, hasSessions: boolean) {
     sortBy: { field: "createdAt", direction: "desc" },
   });
   return {
-    asOf,
-    new7: await signups(7),
-    new30: await signups(30),
-    users: await db.count({ model: "user" }),
+    ...counts,
+    users: total,
     sessions: hasSessions ? await db.count({ model: "session", where: [active()] }) : null,
     recentSignups: latest.map(user),
+  };
+}
+
+export async function waitlistEntries(db: Reader, page: Pagination) {
+  const rows = await db.findMany<{ email: string; locale?: string | null; createdAt: Date }>({
+    model: "waitlist",
+    select: ["email", "locale", "createdAt"],
+    sortBy: { field: "email", direction: "asc" },
+    ...windowFor(page),
+  });
+  return {
+    hasMore: rows.length > page.limit,
+    items: rows.slice(0, page.limit).map(({ email, locale, createdAt }) => ({
+      email,
+      locale: locale ?? null,
+      createdAt,
+    })),
   };
 }
 

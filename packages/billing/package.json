@@ -1,7 +1,7 @@
 {
   "name": "@betterlens/billing",
   "version": "0.1.0",
-  "description": "Better Auth plugin for monthly subscriptions, credit packs and annual licenses",
+  "description": "Better Auth plugin for account plans, credit packs and recurring device licenses",
   "type": "module",
   "license": "MIT",
   "author": "Quandelia",

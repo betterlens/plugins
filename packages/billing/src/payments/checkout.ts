@@ -98,11 +98,10 @@ export function checkouts(database: () => DBAdapter, now: () => Date, providers:
     if (failure) throw new APIError("SERVICE_UNAVAILABLE", { message: "Could not verify subscription" });
   }
 
-  async function verify(userId: string, id: string, checkLicense?: () => Promise<void>) {
-    if (checkLicense) await checkLicense();
-    else await refreshAll(userId, true);
+  async function verify(userId: string, id: string, license: boolean) {
+    if (!license) await refreshAll(userId, true);
     const latest = await load(userId);
-    if (!checkLicense) assertFree(latest);
+    if (!license) assertFree(latest);
     if (latest.checkoutId !== id || !latest.checkoutExpiresAt || latest.checkoutExpiresAt <= now())
       throw blocked(latest);
   }
@@ -132,22 +131,23 @@ export function checkouts(database: () => DBAdapter, now: () => Date, providers:
     await clear(userId, account.checkoutId);
   }
 
-  async function retireWeb(
-    userId: string,
-    account: Account,
-    resumePrice?: string,
-    checkLicense?: () => Promise<void>,
-  ) {
+  async function retireWeb(userId: string, account: Account, resumePrice?: string) {
     const result = await webSession(account, resumePrice);
     if (result === "different") throw blocked(account);
     if (result === "complete") {
-      if (account.checkoutPlatform === "license") throw blocked(account);
+      if (account.checkoutPlatform === "license") {
+        await clear(userId, account.checkoutId!);
+        throw new APIError("CONFLICT", {
+          code: "LICENSE_CHECKOUT_COMPLETED",
+          message: "Checkout completed. Reload your licenses before starting another purchase.",
+        });
+      }
       await providers.stripe!.refresh(userId);
       assertFree(await load(userId));
       throw existingSubscription("web");
     }
     if (result !== "closed") {
-      await verify(userId, account.checkoutId!, checkLicense);
+      await verify(userId, account.checkoutId!, account.checkoutPlatform === "license");
       return result;
     }
     await clear(userId, account.checkoutId!);
@@ -160,22 +160,23 @@ export function checkouts(database: () => DBAdapter, now: () => Date, providers:
     else await clear(userId, id);
   }
 
-  async function begin(userId: string, platform: Target, price?: string, checkLicense?: () => Promise<void>) {
+  async function begin(userId: string, platform: Target, price?: string) {
+    const license = platform === "license";
     if (!providers[platform === "license" ? "stripe" : providerFor(platform)])
       throw new APIError("BAD_REQUEST");
     let account = await ensureAccount(database(), userId);
-    if (!checkLicense) assertFree(account);
+    if (!license) assertFree(account);
 
     if (account.checkoutId) {
       const waiting = account.checkoutExpiresAt && account.checkoutExpiresAt > now();
       const resume = waiting && platform === account.checkoutPlatform ? price : undefined;
       if (waiting && !(resume && account.stripeCheckoutSessionId)) throw blocked(account);
       if (account.stripeCheckoutSessionId) {
-        const session = await retireWeb(userId, account, resume, checkLicense);
+        const session = await retireWeb(userId, account, resume);
         if (session) return session;
         // The expiry webhook may have cleared the attempt before Stripe answered.
         account = await load(userId);
-        if (!checkLicense) assertFree(account);
+        if (!license) assertFree(account);
         if (account.checkoutId) throw blocked(account);
       }
     }
@@ -187,7 +188,7 @@ export function checkouts(database: () => DBAdapter, now: () => Date, providers:
       model: "billingAccounts",
       where: [
         ...accountKey(userId),
-        ...(checkLicense ? [] : [{ field: "planRevision", value: account.planRevision ?? null }]),
+        ...(license ? [] : [{ field: "planRevision", value: account.planRevision ?? null }]),
         { field: "checkoutId", value: account.checkoutId ?? null },
       ],
       update: {
@@ -199,12 +200,12 @@ export function checkouts(database: () => DBAdapter, now: () => Date, providers:
     });
     if (changed !== 1) {
       const latest = await load(userId);
-      if (!checkLicense) assertFree(latest);
+      if (!license) assertFree(latest);
       throw blocked(latest);
     }
 
     try {
-      await verify(userId, id, checkLicense);
+      await verify(userId, id, license);
       return { id, platform, expiresAt } as const;
     } catch (error) {
       await clear(userId, id);

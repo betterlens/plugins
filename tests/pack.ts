@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import root from "../package.json" with { type: "json" };
 import billing from "../packages/billing/package.json" with { type: "json" };
 import connector from "../packages/connector/package.json" with { type: "json" };
+import waitlist from "../packages/waitlist/package.json" with { type: "json" };
 
 const dir = mkdtempSync(join(tmpdir(), "betterlens-consumer-"));
 function run(args: string[], cwd = dir) {
@@ -65,6 +66,30 @@ const setup = `
   const config={database:db,baseURL:"http://localhost:3000",secret:"local-only-betterlens-consumer-1234",telemetry:{enabled:false},emailAndPassword:{enabled:true}};
 `;
 try {
+  const packedWaitlist = pack("waitlist");
+  dependencies[waitlist.name] = packedWaitlist;
+  check(
+    setup +
+      `
+    import {waitlist} from "@betterlens/waitlist";
+    import {InferServerPlugin} from "better-auth/client/plugins";
+    import {createAuthClient} from "better-auth/client";
+    const options={...config,plugins:[waitlist()]};
+    await (await getMigrations(options)).runMigrations();
+    checkTables("waitlist");
+    const auth=betterAuth(options);
+    const client=createAuthClient({
+      baseURL:config.baseURL,
+      plugins:[InferServerPlugin<typeof auth,"betterlens-waitlist">()],
+      fetchOptions:{customFetchImpl: (url, init) => auth.handler(new Request(url, init))},
+    });
+    const result=await client.waitlist.join({email:"a@example.org"});
+    deepStrictEqual(result.data,{success:true});
+    deepStrictEqual(await auth.api.joinWaitlist({body:{email:"a@example.org", locale:"fr"}}),{success:true});
+    db.close();`,
+  );
+  console.log("Standalone waitlist passed");
+  delete dependencies[waitlist.name];
   dependencies[connector.name] = pack("connector");
   check(
     setup +
@@ -110,6 +135,7 @@ try {
   if (existsSync(join(dir, "node_modules/stripe"))) throw Error("Unrequested Stripe SDK");
   console.log("Billing without Stripe passed");
   dependencies.stripe = billing.devDependencies.stripe;
+  dependencies[waitlist.name] = packedWaitlist;
   // Exercise the shipped TOML, CLI and declared checkout names without contacting Stripe.
   const packagePath = join(dir, "node_modules", billing.name);
   writeFileSync(join(dir, "billing.toml"), readFileSync(join(packagePath, "examples/licenses.toml")));
@@ -121,7 +147,7 @@ try {
     delete process.env.REVENUECAT_PROJECT_ID;
     globalThis.fetch=async (url) => {
       if(url!=="https://api.stripe.com/v1/prices/price_pro_annual") throw Error("Unexpected request");
-      return Response.json({id:"price_pro_annual",product:"prod_license_pro",type:"one_time",recurring:null,active:true,livemode:false});
+      return Response.json({id:"price_pro_annual",product:"prod_license_pro",type:"recurring",recurring:{interval:"year",interval_count:1},active:true,livemode:false});
     };`,
   );
   run(["--preload", "./provider.ts", join(packagePath, "dist/verify.js"), "billing.toml", "--types"]);
@@ -130,12 +156,15 @@ try {
       `
     import {billing} from "@betterlens/billing";
     import {connector} from "@betterlens/connector";
+    import {waitlist} from "@betterlens/waitlist";
     import Stripe from "stripe";
     import catalog from "./billing.toml";
     import {InferServerPlugin} from "better-auth/client/plugins";
     import {createAuthClient} from "better-auth/client";
     const stripe={client:new Stripe("sk_test_mock"),live:false,webhookSecret:"whsec_test",returnUrl:"https://example.org"};
-    const licensing=billing({catalog,providers:{stripe}});
+    import {generateKeyPairSync} from "node:crypto";
+    const privateKey=generateKeyPairSync("ed25519").privateKey.export({format:"pem",type:"pkcs8"}).toString();
+    const licensing=billing({catalog,providers:{stripe},licenses:{privateKey,product:"desktop"}});
     const key="local-only-betterlens-connector-1234";
     const licenseAuth=betterAuth({...config,plugins:[licensing,connector({apiKey:key,billing:true,experimentalNameSearch:true})]});
     const client=createAuthClient({plugins:[InferServerPlugin<typeof licenseAuth,"betterlens-billing">()]});
@@ -143,28 +172,30 @@ try {
     const valid:Order={license:"pro"};
     // @ts-expect-error This catalog has no wallet.
     const wallet=client.credits;
-    // @ts-expect-error Certificate signing is disabled.
-    const certificate=client.licenses.certificate;
+    const activate=client.licenses.activate;
+    const list=client.licenses.list;
     // @ts-expect-error The TOML contains no license named gold.
     const invalid:Order={license:"gold"};
     await (await getMigrations(licenseAuth.options)).runMigrations();
-    checkTables("billingAccounts","billingLicensePayments");
+    checkTables("billingAccounts","billingLicenses");
     await licenseAuth.$context;
     const features=await licenseAuth.handler(new Request(config.baseURL+"/api/auth/betterlens/features",{headers:{authorization:"Bearer "+key}}));
-    deepStrictEqual(await features.json(),{version:1,sessions:true,nameSearch:true,organizations:false,plans:false,credits:false,licenses:true});
-    if(!licenseAuth.api.getLicense || await licensing.licenses.get("new")) throw Error("Invalid license");
+    deepStrictEqual(await features.json(),{version:1,sessions:true,nameSearch:true,organizations:false,plans:false,credits:false,licenses:true,waitlist:false});
+    if(!licenseAuth.api.activateLicense || (await licensing.licenses.list("new")).items.length) throw Error("Invalid license");
     const pro={credits:0,stripe:{product:"prod_pro",price:"price_monthly"},revenuecat:{ios:"monthly",android:"monthly"}};
     const plugin=billing({catalog:{subscriptions:{pro}},providers:{
       stripe,
       revenuecat:{entitlement:"paid",apiKey:"test",environment:"SANDBOX",webhookToken:"local-only-betterlens-webhook-1234"}}});
-    const options={...config,plugins:[plugin,connector({apiKey:"local-only-betterlens-connector-1234"})]};
+    const options={...config,plugins:[plugin,waitlist(),connector({apiKey:key,waitlist:true})]};
     await (await getMigrations(options)).runMigrations();
     const auth=betterAuth(options);
     if(!auth.api.beginCheckout || !auth.api.stripeCheckout || !auth.api.stripePortal || !auth.api.stripeWebhook || !auth.api.revenueCatWebhook)throw Error("Missing endpoints");
-    checkTables("billingAccounts","billingLicensePayments");
+    checkTables("billingAccounts","billingLicenses","waitlist");
+    const summary=await auth.handler(new Request(config.baseURL+"/api/auth/betterlens/waitlist/overview",{headers:{authorization:"Bearer "+key}}));
+    deepStrictEqual((await summary.json()).total,0);
     db.close();`,
   );
-  for (const name of [billing.name, connector.name]) {
+  for (const name of [billing.name, connector.name, waitlist.name]) {
     const path = join(dir, "node_modules", name);
     if (readFileSync(join(path, "LICENSE"), "utf8") !== readFileSync("LICENSE", "utf8"))
       throw Error("Unexpected license in " + name);
@@ -182,7 +213,7 @@ try {
       }
     }
   }
-  console.log("Both plugins with Stripe and documentation passed");
+  console.log("All plugins with Stripe and documentation passed");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

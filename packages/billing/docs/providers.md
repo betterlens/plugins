@@ -27,7 +27,7 @@ export const stripe = {
 };
 ~~~
 
-Assign one unique product and one current price to each offer. Use monthly recurring prices for subscriptions and one-time prices for packs and licenses. Configure the hosted customer portal if customers manage subscriptions on the web.
+Assign one unique product and one current price to each offer. Use recurring prices for account plans and device licenses. Plans with credit allowances require monthly prices. Use one-time prices for packs. Configure the hosted customer portal if customers manage subscriptions on the web.
 
 Stripe Checkout links the customer to the signed-in account on first use. Send `POST /api/auth/stripe/checkout` with one of these bodies. Redirect the browser to the returned `url`.
 
@@ -35,7 +35,7 @@ Stripe Checkout links the customer to the signed-in account on first use. Send `
 | --- | --- |
 | [Subscription](subscriptions.md#web-checkout) | `{ "subscription": "pro" }` |
 | [Pack](credits.md) | `{ "pack": "small", "quantity": 2 }`. Quantity defaults to one. |
-| [License](licenses.md#buy-read-and-renew) | `{ "license": "pro" }` |
+| [License](licenses.md#buy-and-manage) | `{ "license": "pro" }` |
 
 ## RevenueCat
 
@@ -101,13 +101,13 @@ Send signed events to `POST /api/auth/stripe/webhook`. Configure the events for 
 
 | Feature | Events | Effect |
 | --- | --- | --- |
-| Subscriptions | `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `customer.subscription.paused`, `customer.subscription.resumed` | Read the customer's current subscriptions, including when a notification concerns an older one. |
-| Checkout | `checkout.session.completed`, `checkout.session.async_payment_succeeded` | Refresh subscription access or grant a paid pack or license once per session. |
+| Subscriptions and licenses | `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `customer.subscription.paused`, `customer.subscription.resumed` | Read the customer's current subscriptions, including when a notification concerns an older one. |
+| Checkout | `checkout.session.completed`, `checkout.session.async_payment_succeeded` | Refresh the plan or license, or grant a paid pack once per session. |
 | Subscription and license reservations | `checkout.session.expired`, `checkout.session.async_payment_failed` | Release the matching reservation. |
-| Monthly credits | `invoice.paid` | Match one positive, non-prorated line to the subscription and period. |
-| Refunds and reversals | `charge.refunded`, `refund.updated`, `refund.failed` | Apply the cumulative refund to the original receipt. |
+| Monthly credits and licenses | `invoice.paid` | Match a paid period to the subscription and refresh its allowance or license. |
+| Refunds and reversals | `charge.refunded`, `refund.updated`, `refund.failed` | Adjust the original credit payment or recheck the current license invoice. |
 
-Monthly credits require [invoice parent details](https://docs.stripe.com/changelog/basil/2025-03-31/adds-new-parent-field-to-invoicing-objects) and [line pricing](https://docs.stripe.com/changelog/basil/2025-03-31/invoice-pricing-configurations) from API version `2025-03-31.basil` or later. A paid subscription invoice missing these details returns HTTP 503. Check the endpoint version and confirm the plugin receives a corrected invoice. Repeated deliveries grant credits once.
+Monthly credits and device licenses require [invoice parent details](https://docs.stripe.com/changelog/basil/2025-03-31/adds-new-parent-field-to-invoicing-objects) and [line pricing](https://docs.stripe.com/changelog/basil/2025-03-31/invoice-pricing-configurations) from API version `2025-03-31.basil` or later. A paid subscription invoice missing these details returns HTTP 503. Check the endpoint version and confirm the plugin receives a corrected invoice. Repeated deliveries grant credits once.
 
 ## RevenueCat webhook
 
@@ -131,10 +131,10 @@ Apply Better Auth migrations with billing registered. For SQLite, run `db.exec("
 | `billingWallets` | Credits | Monthly, permanent and reserved balances |
 | `billingUsage` | Credits | Reservations, consumption and releases |
 | `billingCreditPayments` | Credits | Payment receipts and refund adjustments |
-| `billingLicensePayments` | Licenses | Annual payments and refunds |
+| `billingLicenses` | Licenses | One row per recurring subscription with status, expiry, encrypted code and optional device binding |
 
 Subscriptions add indexes on `billingAccounts(plan, userId)` and `billingAccounts(planExpiresAt)`. Run migrations again when enabling features that change the schema. Billing never adds columns to `user`.
 
-With foreign keys enforced, deleting a user removes the billing account, wallet and usage. Payment receipts retain their references and clear their user ID. Handle any active provider subscriptions as part of your app's account deletion flow.
+With foreign keys enforced, deleting a user removes the billing account, licenses, wallet and usage. Credit payment receipts retain their references and clear their user ID. Handle any active provider subscriptions as part of your app's account deletion flow.
 
 [Back to setup](../README.md)

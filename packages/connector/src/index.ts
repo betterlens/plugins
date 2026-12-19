@@ -6,16 +6,18 @@ import {
   balances,
   billingPage,
   billingSnapshot,
+  licensePage,
   licenses,
   subscriptions,
   type BillingViews,
 } from "./billing.js";
 import { members, organizations, sessions } from "./activity.js";
-import { detail, filters, overview, pagination, users } from "./queries.js";
+import { detail, filters, overview, pagination, registrations, users, waitlistEntries } from "./queries.js";
 
 export interface ConnectorOptions {
   apiKey: string;
   billing?: boolean;
+  waitlist?: boolean;
   /**
    * Enables partial name search. Disabled by default. Searches can scan the entire user
    * table and slow the database. Configure an appropriate index before enabling this.
@@ -24,7 +26,7 @@ export interface ConnectorOptions {
   experimentalNameSearch?: boolean;
 }
 
-export function connector({ apiKey, billing = false, experimentalNameSearch }: ConnectorOptions) {
+export function connector({ apiKey, billing = false, waitlist, experimentalNameSearch }: ConnectorOptions) {
   if (typeof apiKey !== "string" || !/^[!-~]{32,256}$/.test(apiKey))
     throw new TypeError("Use a dedicated connector key of 32 to 256 printable characters");
   const expected = Buffer.from("Bearer " + apiKey);
@@ -42,6 +44,7 @@ export function connector({ apiKey, billing = false, experimentalNameSearch }: C
       nameSearch: experimentalNameSearch === true,
       sessions: !!ctx.context.tables.session,
       organizations: plugins.some((p) => p.id === "organization"),
+      waitlist: waitlist === true && plugins.some((p) => p.id === "betterlens-waitlist"),
       plans: !!views?.subscription,
       credits: !!views?.credits,
       licenses: !!views?.licenses,
@@ -57,6 +60,17 @@ export function connector({ apiKey, billing = false, experimentalNameSearch }: C
   function id(value: string) {
     if (!value || value.length > 256) throw new APIError("BAD_REQUEST");
     return value;
+  }
+
+  // A project key can be used outside the dashboard. Share a small rate budget
+  // across billing reads, after authentication and before the first database call.
+  const billingReads: number[] = [];
+  function readBilling<T>(run: () => Promise<T>) {
+    const now = Date.now();
+    while (billingReads.length && billingReads[0]! <= now) billingReads.shift();
+    if (billingReads.length >= 15) throw new APIError("TOO_MANY_REQUESTS");
+    billingReads.push(now + 1000);
+    return read(run);
   }
 
   // Bound concurrent dashboard reads per plugin instance, without queueing work.
@@ -112,22 +126,35 @@ export function connector({ apiKey, billing = false, experimentalNameSearch }: C
           return ctx.json(await read(() => members(ctx.context.adapter, id(ctx.params.id), ctx.query)));
         },
       ),
+      lensWaitlist: createAuthEndpoint("/betterlens/waitlist", { ...get, query: pagination }, async (ctx) => {
+        if (!ctx.context.features.waitlist) throw new APIError("NOT_FOUND");
+        return ctx.json(await read(() => waitlistEntries(ctx.context.adapter, ctx.query)));
+      }),
+      lensWaitlistOverview: createAuthEndpoint("/betterlens/waitlist/overview", get, async (ctx) => {
+        if (!ctx.context.features.waitlist) throw new APIError("NOT_FOUND");
+        return ctx.json(await read(() => registrations(ctx.context.adapter, "waitlist")));
+      }),
       lensBilling: createAuthEndpoint(
         "/betterlens/billing",
         { ...get, query: z.strictObject({ userId: z.string().min(1).max(256).optional() }) },
         async (ctx) =>
           ctx.json(
-            await read(() => billingSnapshot(ctx.context.adapter, ctx.context.views, ctx.query.userId)),
+            await readBilling(() =>
+              billingSnapshot(ctx.context.adapter, ctx.context.views, ctx.query.userId),
+            ),
           ),
       ),
       lensSubscriptions: createAuthEndpoint("/betterlens/billing/subscriptions", directory, async (ctx) =>
-        ctx.json(await read(() => subscriptions(ctx.context.adapter, ctx.context.views, ctx.query))),
+        ctx.json(await readBilling(() => subscriptions(ctx.context.adapter, ctx.context.views, ctx.query))),
       ),
       lensCredits: createAuthEndpoint("/betterlens/billing/credits", directory, async (ctx) =>
-        ctx.json(await read(() => balances(ctx.context.adapter, ctx.context.views, ctx.query))),
+        ctx.json(await readBilling(() => balances(ctx.context.adapter, ctx.context.views, ctx.query))),
       ),
-      lensLicenses: createAuthEndpoint("/betterlens/billing/licenses", directory, async (ctx) =>
-        ctx.json(await read(() => licenses(ctx.context.adapter, ctx.context.views, ctx.query))),
+      lensLicenses: createAuthEndpoint(
+        "/betterlens/billing/licenses",
+        { ...get, query: licensePage },
+        async (ctx) =>
+          ctx.json(await readBilling(() => licenses(ctx.context.adapter, ctx.context.views, ctx.query))),
       ),
     },
   } satisfies BetterAuthPlugin;

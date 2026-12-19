@@ -68,16 +68,16 @@ export async function database(file?: string) {
 export async function setup<const T extends BetterAuthPlugin[]>(
   plugins: T,
   existing?: Database | Pool,
-  sessions: Pick<BetterAuthOptions, "secondaryStorage" | "session"> = {},
+  overrides: Pick<BetterAuthOptions, "secondaryStorage" | "session" | "rateLimit"> = {},
 ) {
   const options = {
     database: existing ?? (await database()),
     plugins,
-    ...sessions,
     baseURL: origin,
     secret: "local-tests-only-better-auth-dummy-3azQ27",
     emailAndPassword: { enabled: true },
     rateLimit: { enabled: false },
+    ...overrides,
     telemetry: { enabled: false },
     logger: { disabled: true },
   };

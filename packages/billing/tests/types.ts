@@ -56,6 +56,7 @@ export function typedCheckout(stripe: StripeConfig) {
   });
   const plugin = billing({
     catalog: { licenses: { pro: { stripe: { product: "prod_year", price: "year" } } } },
+    licenses: { product: "test", privateKey: "test" },
     providers: { stripe },
   });
   const auth = betterAuth({ plugins: [plugin] });
@@ -63,11 +64,10 @@ export function typedCheckout(stripe: StripeConfig) {
   // @ts-expect-error A license-only app has no subscription plan.
   void client.$Infer.Session.user.plan;
   client.stripe.checkout({ license: "pro" });
-  client.licenses.get();
-  // @ts-expect-error No signing key was configured.
-  client.licenses.certificate();
-  // @ts-expect-error No signing key was configured.
-  plugin.licenses.issue("id");
+  client.licenses.list();
+  client.licenses.activate({ code: "code", fingerprint: "hash" });
+  // @ts-expect-error Activation always needs a fingerprint.
+  client.licenses.activate({ code: "code" });
   // @ts-expect-error A license-only app has no wallet.
   client.credits.balance();
   // @ts-expect-error A license-only app has no subscription checkout.
@@ -92,8 +92,8 @@ export function typedSubscriptions(stripe: StripeConfig) {
   const auth = betterAuth({ plugins: [plugin] });
   const client = createAuthClient({ plugins: [InferServerPlugin<typeof auth, "betterlens-billing">()] });
   plugin.credits.balance("id");
-  plugin.licenses.issue("id");
-  client.licenses.certificate();
+  plugin.licenses.list("id");
+  client.licenses.list();
   client.credits.balance();
   client.billing.refreshSubscription();
   // @ts-expect-error Stripe-only apps have no native checkout.

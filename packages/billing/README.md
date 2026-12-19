@@ -1,12 +1,11 @@
 # @betterlens/billing
 
-A Better Auth plugin for monthly subscriptions, permanent credit packs and annual account licenses. Billing stores purchases in your database. Your app decides what each user can do.
+A Better Auth plugin for account subscriptions, permanent credit packs and recurring device licenses. Billing stores purchases in your database. Your app decides what each user can do.
 
 | What you sell | Start here |
 | --- | --- |
 | Monthly plans and credit packs on web and mobile | [Subscription catalog](examples/subscriptions.toml) and the example below |
-| Annual account licenses | [License catalog](examples/licenses.toml) and [license checkout](docs/licenses.md) |
-| Desktop licenses with offline verification | Use the same license catalog and enable [signed certificates](docs/licenses.md#offline-verification) |
+| Recurring device licenses | [License catalog](examples/licenses.toml) and [checkout, activation and offline verification](docs/licenses.md) |
 | Credits managed by your own backend | [Standalone wallet](docs/credits.md#standalone-wallet) |
 
 ## 1. Install
@@ -116,5 +115,5 @@ With a paid Pro subscription and one pack, this returns `{ plan: "pro", availabl
 
 - [Subscriptions](docs/subscriptions.md) covers checkout, plan access, JWTs and conflicting purchases.
 - [Credits](docs/credits.md) covers spending, reservations, retries and refunds.
-- [Licenses](docs/licenses.md) covers annual purchases, renewal and offline verification.
+- [Licenses](docs/licenses.md) covers recurring purchases, device activation and offline verification.
 - [Providers](docs/providers.md) covers setup, price changes, webhooks and database tables.
