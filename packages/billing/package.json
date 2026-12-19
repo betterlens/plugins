@@ -1,0 +1,54 @@
+{
+  "name": "@betterlens/billing",
+  "version": "0.1.0",
+  "description": "Better Auth plugin for monthly subscriptions, credit packs and annual licenses",
+  "type": "module",
+  "license": "MIT",
+  "author": "Quandelia",
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist",
+    "docs",
+    "examples"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "billing-verify": "./dist/verify.js"
+  },
+  "scripts": {
+    "billing:verify": "bun --no-env-file src/verify.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "prepack": "bun run build",
+    "test": "bun --no-env-file test"
+  },
+  "peerDependencies": {
+    "better-auth": "~1.7.30",
+    "stripe": "^23"
+  },
+  "devDependencies": {
+    "stripe": "^23"
+  },
+  "dependencies": {
+    "better-call": "~1.4.5",
+    "jose": "^6.3.1",
+    "zod": "^4.6.6"
+  },
+  "peerDependenciesMeta": {
+    "stripe": {
+      "optional": true
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/betterlens/plugins.git",
+    "directory": "packages/billing"
+  }
+}

@@ -1,0 +1,86 @@
+import type { DBTransactionAdapter as Tx } from "better-auth";
+import { balance, giveBack, type WalletConfig } from "./balance.js";
+import { amount, CreditError, type Reservation, type Wallet } from "./schema.js";
+
+function key(w: Wallet, id: string) {
+  return [
+    { field: "userId", value: w.userId },
+    { field: "operationId", value: id },
+  ];
+}
+
+function receipt(w: Wallet, r: Reservation, replayed: boolean, now: Date) {
+  return {
+    operationId: r.operationId,
+    status: r.status,
+    consumed: r.consumed,
+    expiresAt: r.expiresAt,
+    replayed,
+    ...balance(w, now),
+  };
+}
+
+export async function reserve(
+  tx: Tx,
+  w: Wallet,
+  now: Date,
+  id: string,
+  units: number,
+  config: WalletConfig,
+  direct: boolean,
+) {
+  amount(units);
+  const old = await tx.findOne<Reservation>({ model: "billingUsage", where: key(w, id) });
+  if (old) {
+    if (
+      old.periodReserved + old.permanentReserved !== units ||
+      (direct && (old.status !== "settled" || old.consumed !== units))
+    )
+      throw new CreditError("CONFLICT");
+    return receipt(w, old, true, now);
+  }
+
+  // The first 48 bits of a UUIDv7 give its creation time in Unix milliseconds.
+  const issuedAt = Number.parseInt(id.slice(0, 13).replace("-", ""), 16);
+  if (issuedAt > +now) throw new CreditError("OPERATION_IN_FUTURE");
+  if (+now - issuedAt >= config.idempotencyMs) throw new CreditError("OPERATION_EXPIRED");
+
+  const funds = balance(w, now);
+  if (units > funds.available) throw new CreditError("INSUFFICIENT_CREDITS");
+  const periodReserved = Math.min(units, Math.max(0, funds.periodCredits));
+  const permanentReserved = units - periodReserved;
+  w.periodCredits -= periodReserved;
+  w.permanentCredits -= permanentReserved;
+  if (!direct) w.reservedCredits += units;
+  const row: Reservation = {
+    userId: w.userId,
+    operationId: id,
+    periodId: w.periodId,
+    periodReserved,
+    permanentReserved,
+    status: direct ? "settled" : "pending",
+    consumed: direct ? units : 0,
+    createdAt: now,
+    expiresAt: new Date(+now + config.reservationTimeoutMs),
+  };
+  await tx.create({ model: "billingUsage", data: row });
+  return receipt(w, row, false, now);
+}
+
+export async function finish(tx: Tx, w: Wallet, now: Date, id: string, actual: number | null) {
+  const where = key(w, id);
+  const r = await tx.findOne<Reservation>({ model: "billingUsage", where });
+  if (!r) throw new CreditError("UNKNOWN_RESERVATION");
+  const status = actual === null ? "released" : "settled";
+  const consumed = amount(actual ?? 0, true);
+  // Return an error value so lazy expiration commits before rejecting late settlement.
+  if (r.status === "expired") return null;
+  if (r.status !== "pending") {
+    if (r.status !== status || r.consumed !== consumed) throw new CreditError("CONFLICT");
+    return receipt(w, r, true, now);
+  }
+  if (consumed > r.periodReserved + r.permanentReserved) throw new CreditError("CONFLICT");
+  giveBack(w, r, consumed);
+  await tx.update({ model: "billingUsage", where, update: { status, consumed } });
+  return receipt(w, { ...r, status, consumed }, false, now);
+}

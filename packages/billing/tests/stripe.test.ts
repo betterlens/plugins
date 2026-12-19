@@ -1,0 +1,769 @@
+import { expect, test } from "bun:test";
+import { jwt } from "better-auth/plugins";
+import Stripe from "stripe";
+import { billing as createBilling } from "../src/index.js";
+import { clock, setup } from "../../../tests/helpers.js";
+
+const returnUrl = "https://app.example.org/billing";
+
+async function fixture(paidPrice: 10 | 15 = 15) {
+  const stripeClient = new Stripe("sk_test_mock", {
+    host: "127.0.0.1",
+    port: 1,
+    protocol: "http",
+    maxNetworkRetries: 0,
+  });
+  const secret = "whsec_local_test_only";
+  const time = clock();
+  const config = {
+    subscriptions: {
+      pro: { credits: 60, stripe: { product: "prod_pro", price: "price_pro_15" } },
+      plus: { credits: 30, stripe: { product: "prod_plus", price: "price_plus" } },
+      basic: { credits: 0, stripe: { product: "prod_basic", price: "price_basic" } },
+    },
+    packs: { small: { credits: 10, stripe: { product: "prod_pack", price: "price_pack" } } },
+  };
+  const billing = createBilling({
+    catalog: config,
+    credits: { now: time.now },
+    providers: {
+      stripe: {
+        client: stripeClient,
+        webhookSecret: secret,
+        live: false,
+        returnUrl,
+      },
+    },
+  });
+  const wallet = billing.credits;
+  const plugin = billing.stripe;
+  const tokens = jwt({ jwt: { definePayload: ({ user }) => billing.claims(user) } });
+  const { request, adapter, auth, user } = await setup([billing, tokens]);
+  const signup = await request("/sign-up/email", {
+    email: "customer@example.org",
+    name: "Customer",
+    password: "testing-123",
+  });
+  const headers = { cookie: signup.headers.get("set-cookie")!.split(";")[0]! };
+  const {
+    user: { id },
+  } = (await auth.api.getSession({ headers: new Headers(headers) }))!;
+  const readPlan = () => billing.subscriptions.get(id);
+  const plan = async () => {
+    const current = await readPlan();
+    const name: "free" | "plus" | "pro" | "basic" = current.plan;
+    // @ts-expect-error The subscription getter preserves the app's literal plan names.
+    const invalid: "outside" = current.plan;
+    void invalid;
+    return name;
+  };
+  const token = async () => {
+    const body = await auth.api.getToken({ headers: new Headers(headers) });
+    return (await auth.api.verifyJWT({ body })).payload;
+  };
+  const customer = "cus_123";
+  const link = (stripeCustomerId: string | null) =>
+    adapter.update({
+      model: "billingAccounts",
+      where: [{ field: "userId", value: id }],
+      update: { stripeCustomerId },
+    });
+  await adapter.create({ model: "billingAccounts", data: { userId: id, stripeCustomerId: customer } });
+  const start = Math.floor(+time.now() / 1000);
+  const item = {
+    id: "si_1",
+    subscription: "sub_1",
+    price: {
+      id: "price_pro_" + paidPrice,
+      product: "prod_pro",
+      recurring: { interval: "month", interval_count: 1 },
+    },
+    quantity: 1,
+    current_period_start: start,
+    current_period_end: start + 2000,
+  };
+  const line = {
+    parent: {
+      subscription_item_details: { subscription: "sub_1", subscription_item: item.id, proration: false },
+    },
+    pricing: { price_details: { price: item.price.id, product: item.price.product } },
+    period: { start, end: start + 2000 },
+    amount: paidPrice * 100,
+    discount_amounts: [] as { amount: number }[],
+  };
+  const invoice = {
+    object: "invoice",
+    id: "in_first",
+    customer,
+    status: "paid",
+    billing_reason: "subscription_create",
+    amount_paid: line.amount,
+    parent: { subscription_details: { subscription: "sub_1" } },
+    lines: { data: [line], has_more: false },
+  };
+  const sub = {
+    object: "subscription",
+    livemode: false,
+    customer,
+    id: "sub_1",
+    status: "active",
+    metadata: {},
+    cancel_at: null as number | null,
+    items: { data: [item] },
+  };
+  let reads = 0;
+  const subscriptions = [sub];
+  Object.assign(stripeClient.subscriptions, {
+    list: async (params: { customer: string }) => {
+      reads++;
+      expect(params.customer).toBe(customer);
+      return { data: structuredClone(subscriptions.filter((s) => s.status !== "canceled")), has_more: false };
+    },
+  });
+  const charges = {
+    ch_sub: {
+      id: "ch_sub",
+      customer,
+      payment_intent: "pi_sub",
+      amount: line.amount,
+      amount_refunded: line.amount,
+    },
+    ch_pack: { id: "ch_pack", customer, payment_intent: "pi_pack", amount: 200, amount_refunded: 50 },
+  };
+  Object.assign(stripeClient.charges, {
+    retrieve: async (id: keyof typeof charges) => charges[id],
+  });
+  Object.assign(stripeClient.invoicePayments, {
+    list: async ({ payment }: { payment: { payment_intent: string } }) => ({
+      data: payment.payment_intent === "pi_sub" ? [{ invoice: "in_first" }] : [],
+    }),
+  });
+  const pack = { quantity: 2, price: { id: "price_pack", product: "prod_pack" } };
+  Object.assign(stripeClient.checkout.sessions, {
+    list: async ({ payment_intent }: { payment_intent: string }) => ({
+      data: payment_intent === "pi_pack" ? [{ id: "cs_1", mode: "payment", customer }] : [],
+    }),
+    listLineItems: async () => ({ data: [pack], has_more: false }),
+  });
+  async function send(type: string, object: unknown, valid = true, livemode = false) {
+    const body = {
+      created: Math.floor(+time.now() / 1000),
+      id: "evt_" + crypto.randomUUID(),
+      object: "event",
+      type,
+      data: { object },
+      livemode,
+    };
+    const signature = await stripeClient.webhooks.generateTestHeaderStringAsync({
+      payload: JSON.stringify(body),
+      secret: valid ? secret : "wrong",
+    });
+    return request("/stripe/webhook", body, { "stripe-signature": signature });
+  }
+  return {
+    id,
+    wallet,
+    sub,
+    invoice,
+    line,
+    item,
+    send,
+    adapter,
+    pack,
+    plan,
+    link,
+    time,
+    reads: () => reads,
+    charges,
+    subscriptions,
+    user,
+    plugin,
+    readPlan,
+    token,
+    stripeClient,
+    request,
+    headers,
+  };
+}
+
+test("signed events refresh from Stripe and paid cycles grant once", async () => {
+  const { id, wallet, sub, invoice, item, line, send, adapter, plan, reads, time } = await fixture();
+  expect((await send("invoice.paid", invoice, false)).status).toBe(400);
+  expect((await send("invoice.paid", invoice, true, true)).status).toBe(200);
+  expect(reads()).toBe(0);
+  expect((await send("customer.subscription.created", sub)).status).toBe(200);
+  expect(
+    await adapter.findOne({ model: "billingAccounts", where: [{ field: "userId", value: id }] }),
+  ).toMatchObject({
+    plan: "pro",
+  });
+  expect(await plan()).toBe("pro");
+  expect(reads()).toBe(1);
+  expect((await wallet.balance(id)).available).toBe(0);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  await wallet.consume(id, time.operationId(), 25);
+  expect(
+    (await send("customer.subscription.deleted", { ...sub, id: "sub_old", status: "canceled" })).status,
+  ).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(35);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(35);
+  time.advance(2_000_000);
+  item.current_period_start += 2000;
+  item.current_period_end += 2000;
+  expect((await send("customer.subscription.updated", sub)).status).toBe(200);
+  // A delayed invoice cannot fund the next period.
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(0);
+  line.period = { start: item.current_period_start, end: item.current_period_end };
+  invoice.billing_reason = "subscription_cycle";
+  invoice.id = "in_renewal";
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(60);
+  sub.status = "canceled";
+  expect((await send("customer.subscription.deleted", sub)).status).toBe(200);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect(await plan()).toBe("free");
+  expect((await wallet.balance(id)).available).toBe(0);
+});
+
+test("a delayed active event cannot resurrect a canceled plan, JWT or unused credits", async () => {
+  const { send, sub, invoice, plan, token, wallet, id, time } = await fixture();
+  const active = structuredClone(sub);
+  await send("customer.subscription.created", active);
+  await send("invoice.paid", invoice);
+  await wallet.consume(id, time.operationId(), 10);
+  expect((await wallet.balance(id)).available).toBe(50);
+  sub.status = "canceled";
+  expect((await send("customer.subscription.deleted", sub)).status).toBe(200);
+  expect(await plan()).toBe("free");
+  expect((await send("customer.subscription.updated", active)).status).toBe(200);
+  expect(await plan()).toBe("free");
+  expect((await token())?.plan).toBe("free");
+  expect(await wallet.balance(id)).toMatchObject({ available: 0, periodExpiresAt: null });
+});
+
+test("a failed subscription write requests redelivery, then the retry revokes access", async () => {
+  const { send, sub, invoice, adapter, plan, wallet, id } = await fixture();
+  await send("invoice.paid", invoice);
+  expect(await plan()).toBe("pro");
+  sub.status = "canceled";
+  const transaction = adapter.transaction;
+  adapter.transaction = async () => {
+    throw new Error("database unavailable");
+  };
+  try {
+    expect((await send("customer.subscription.deleted", sub)).status).toBe(503);
+  } finally {
+    adapter.transaction = transaction;
+  }
+  expect(await plan()).toBe("pro");
+  expect((await wallet.balance(id)).available).toBe(60);
+  expect((await send("customer.subscription.deleted", sub)).status).toBe(200);
+  expect(await plan()).toBe("free");
+  expect((await wallet.balance(id)).available).toBe(0);
+});
+
+test("a provider outage preserves the last valid access and requests a retry", async () => {
+  const { send, sub, invoice, stripeClient, wallet, id, plan } = await fixture();
+  await send("invoice.paid", invoice);
+  Object.assign(stripeClient.subscriptions, {
+    list: async () => {
+      throw new Error("offline");
+    },
+  });
+  expect((await send("customer.subscription.updated", sub)).status).toBe(503);
+  expect(await plan()).toBe("pro");
+  expect((await wallet.balance(id)).available).toBe(60);
+});
+
+test("a subscriber on the previous Stripe price keeps the plan and receives one allowance per renewal", async () => {
+  const { id, wallet, send, sub, item, invoice, line, time, plan } = await fixture(10);
+  expect((await send("customer.subscription.created", sub)).status).toBe(200);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  await wallet.consume(id, time.operationId(), 20);
+  time.advance(500000);
+  item.current_period_start += 500;
+  item.current_period_end = item.current_period_start + 30 * 86400;
+  invoice.id = "in_renewal";
+  invoice.billing_reason = "subscription_cycle";
+  line.period = { start: item.current_period_start, end: item.current_period_end };
+  expect((await send("customer.subscription.updated", sub)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(0);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect(await plan()).toBe("pro");
+  expect((await wallet.consume(id, time.operationId(), 5)).available).toBe(55);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(55);
+});
+
+test("incompatible invoice formats fail visibly and a corrected delivery funds the period once", async () => {
+  const { id, wallet, send, invoice, line, sub } = await fixture();
+  const legacy = { ...invoice, parent: undefined, subscription: sub.id };
+  expect((await send("invoice.paid", legacy)).status).toBe(503);
+  for (const invalid of [
+    { ...line, parent: undefined },
+    { ...line, pricing: undefined },
+  ]) {
+    const broken = { ...invoice, lines: { data: [invalid], has_more: false } };
+    expect((await send("invoice.paid", broken)).status).toBe(503);
+  }
+  const standalone = { ...invoice, parent: null, billing_reason: "manual" };
+  expect((await send("invoice.paid", standalone)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(0);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(60);
+});
+
+test("a delayed paid cycle uses its own product even after an upgrade and a newer proration", async () => {
+  const { id, wallet, send, invoice, line, plan, sub, time } = await fixture();
+  expect((await send("customer.subscription.created", sub)).status).toBe(200);
+  const proration = structuredClone(invoice);
+  proration.billing_reason = "subscription_update";
+  proration.lines.data[0]!.parent.subscription_item_details.proration = true;
+  invoice.id = "in_delayed";
+  invoice.billing_reason = "subscription_cycle";
+  line.pricing.price_details = { price: "price_plus", product: "prod_plus" };
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect(await plan()).toBe("pro");
+  expect((await wallet.balance(id)).available).toBe(30);
+  await wallet.consume(id, time.operationId(), 5);
+  expect((await send("invoice.paid", proration)).status).toBe(200);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(25);
+});
+
+test("trials, zero charges, prorations and unrelated items never fund a cycle", async () => {
+  const { id, wallet, send, sub, invoice, line, plan } = await fixture();
+  sub.status = "trialing";
+  expect((await send("customer.subscription.created", sub)).status).toBe(200);
+  expect(await plan()).toBe("pro");
+  expect((await wallet.balance(id)).available).toBe(0);
+  sub.status = "active";
+  expect((await send("customer.subscription.updated", sub)).status).toBe(200);
+  expect((await send("invoice.paid", { ...invoice, amount_paid: 0 })).status).toBe(200);
+  line.discount_amounts = [{ amount: line.amount }];
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  line.discount_amounts = [];
+  line.parent.subscription_item_details.proration = true;
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  line.parent.subscription_item_details.proration = false;
+  line.pricing.price_details.product = "prod_unrelated";
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(0);
+});
+
+test("scheduled cancellation caps access and same-cycle recovery restores only unspent credits", async () => {
+  const { id, wallet, send, sub, invoice, plan, item, time } = await fixture();
+  expect((await send("customer.subscription.created", sub)).status).toBe(200);
+  sub.cancel_at = item.current_period_end - 500;
+  expect((await send("customer.subscription.updated", sub)).status).toBe(200);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect((await wallet.balance(id)).periodExpiresAt).toEqual(new Date(sub.cancel_at * 1000));
+  await wallet.consume(id, time.operationId(), 15);
+  sub.status = "paused";
+  expect((await send("customer.subscription.paused", sub)).status).toBe(200);
+  expect(await plan()).toBe("free");
+  expect((await wallet.balance(id)).available).toBe(0);
+  sub.status = "active";
+  expect((await send("customer.subscription.resumed", sub)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(45);
+  sub.status = "unpaid";
+  expect((await send("customer.subscription.updated", sub)).status).toBe(200);
+  expect((await send("invoice.payment_failed", { ...invoice, status: "open", amount_paid: 0 })).status).toBe(
+    200,
+  );
+  expect(await plan()).toBe("free");
+  expect((await wallet.balance(id)).available).toBe(0);
+});
+
+test("a delayed pack on the previous price retries missing ownership and counts the quantity once", async () => {
+  const { id, wallet, send, sub, pack, link } = await fixture();
+  pack.price.id = "price_pack_previous";
+  const session = {
+    object: "checkout.session",
+    customer: sub.customer,
+    id: "cs_1",
+    mode: "payment",
+    payment_status: "unpaid",
+    amount_total: 200,
+    metadata: { credits: 100000 },
+  };
+  expect((await send("checkout.session.completed", session)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(0);
+  session.payment_status = "paid";
+  await link(null);
+  expect((await send("checkout.session.async_payment_succeeded", session)).status).toBe(503);
+  await link(sub.customer);
+  expect((await send("checkout.session.async_payment_succeeded", session)).status).toBe(200);
+  expect((await send("checkout.session.completed", session)).status).toBe(200);
+  pack.price.product = "prod_ignored";
+  session.id = "cs_2";
+  expect((await send("checkout.session.completed", session)).status).toBe(200);
+  expect((await wallet.balance(id)).permanentCredits).toBe(20);
+  expect(await wallet.packStats(id, { days: 30 })).toEqual({ packs: 2, credits: 20 });
+});
+
+test("a missing customer link retries and an invoice never overrides the stored subscription", async () => {
+  const { id, wallet, sub, send, invoice, plan, link, time } = await fixture();
+  await link(null);
+  expect((await send("invoice.paid", invoice)).status).toBe(503);
+  await link(sub.customer);
+  expect((await send("customer.subscription.created", sub)).status).toBe(200);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  await wallet.consume(id, time.operationId(), 15);
+  expect((await send("invoice.payment_failed", invoice)).status).toBe(200);
+  expect(await plan()).toBe("pro");
+  expect((await wallet.balance(id)).available).toBe(45);
+});
+
+test("Stripe ignores unrelated refunds and preserves refunds that precede credit payments", async () => {
+  const { send, invoice, line, pack, stripeClient, adapter, charges, wallet, id, sub } = await fixture();
+  Object.assign(stripeClient.invoices, { retrieve: async () => invoice });
+  const refund = async (charge: { id: string }) =>
+    expect((await send("charge.refunded", charge)).status).toBe(200);
+  pack.price.product = "unrelated";
+  await refund(charges.ch_pack);
+  for (const product of ["unrelated", "prod_basic"]) {
+    line.pricing.price_details.product = product;
+    await refund(charges.ch_sub);
+  }
+  expect(await adapter.count({ model: "billingCreditPayments" })).toBe(0);
+
+  pack.price.product = "prod_pack";
+  line.pricing.price_details.product = "prod_pro";
+  await refund(charges.ch_pack);
+  await refund(charges.ch_sub);
+  expect(await adapter.count({ model: "billingCreditPayments" })).toBe(2);
+  await send("customer.subscription.created", sub);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  const session = {
+    id: "cs_1",
+    mode: "payment",
+    customer: sub.customer,
+    payment_status: "paid",
+    amount_total: 200,
+  };
+  expect((await send("checkout.session.completed", session)).status).toBe(200);
+  expect(await wallet.balance(id)).toMatchObject({ periodCredits: 0, permanentCredits: 15 });
+  expect(await adapter.count({ model: "billingCreditPayments" })).toBe(2);
+});
+
+test("Stripe refunds target the original invoice or pack even after a price change", async () => {
+  const { send, invoice, id, wallet, sub, plan, time, charges, pack } = await fixture(10);
+  const charge = charges.ch_sub;
+  expect((await send("customer.subscription.created", sub)).status).toBe(200);
+  await send("invoice.paid", invoice);
+  await wallet.consume(id, time.operationId(), 20);
+  expect((await send("charge.refunded", charge)).status).toBe(200);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect(await plan()).toBe("pro");
+  expect((await wallet.balance(id)).periodCredits).toBe(-20);
+  sub.status = "canceled";
+  expect((await send("customer.subscription.deleted", sub)).status).toBe(200);
+  expect(await plan()).toBe("free");
+  expect((await wallet.balance(id)).periodCredits).toBe(0);
+  const session = {
+    object: "checkout.session",
+    customer: sub.customer,
+    id: "cs_1",
+    mode: "payment",
+    payment_status: "paid",
+    amount_total: 200,
+  };
+  await send("checkout.session.completed", session);
+  pack.price.product = "retired";
+  const partial = structuredClone(charges.ch_pack);
+  expect((await send("charge.refunded", partial)).status).toBe(200);
+  await send("charge.refunded", partial);
+  expect(await wallet.balance(id)).toMatchObject({ periodCredits: 0, permanentCredits: 15 });
+  time.advance(1000);
+  charges.ch_pack.amount_refunded = 200;
+  await send("charge.refunded", charges.ch_pack);
+  expect(await wallet.balance(id)).toMatchObject({ periodCredits: 0, permanentCredits: 0 });
+  charges.ch_pack.amount_refunded = 50;
+  const failed = { id: "re_2", charge: "ch_pack", status: "failed", amount: 150 };
+  expect((await send("refund.failed", failed)).status).toBe(200);
+  expect((await send("refund.updated", failed)).status).toBe(200);
+  expect(await wallet.balance(id)).toMatchObject({ periodCredits: 0, permanentCredits: 15 });
+});
+
+test("invoice before activation is remembered, including across a stale delivery", async () => {
+  const { id, wallet, sub, invoice, send, plan, reads, time } = await fixture();
+  sub.status = "incomplete";
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect(await plan()).toBe("free");
+  expect((await wallet.balance(id)).available).toBe(0);
+  expect((await send("customer.subscription.created", { ...sub, status: "incomplete" })).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(0);
+  sub.status = "active";
+  expect((await send("customer.subscription.updated", sub)).status).toBe(200);
+  const firstReads = await Promise.all(Array.from({ length: 10 }, () => wallet.balance(id)));
+  for (const balance of firstReads) expect(balance.available).toBe(60);
+  await wallet.consume(id, time.operationId(), 15);
+  const old = structuredClone(invoice);
+  old.id = "in_previous";
+  old.lines.data[0]!.period.start -= 2000;
+  expect((await send("invoice.paid", old)).status).toBe(200);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(45);
+  expect(reads()).toBe(5);
+});
+
+test("subscription and JWT reads stay local, wallet refreshes once after expiry", async () => {
+  const { sub, wallet, send, invoice, id, time, readPlan, token, reads, plugin } = await fixture();
+  await send("invoice.paid", invoice);
+  await wallet.consume(id, time.operationId(), 10);
+  expect((await readPlan()).plan).toBe("pro");
+  expect((await token())?.plan).toBe("pro");
+  expect((await wallet.balance(id)).available).toBe(50);
+  expect(reads()).toBe(1);
+  time.advance(2_000_000);
+  sub.status = "canceled";
+  expect(await token()).toMatchObject({ plan: "free", planExpiresAt: null });
+  expect(await readPlan()).toMatchObject({ plan: "free", planExpiresAt: null });
+  expect(reads()).toBe(1);
+  expect(await wallet.balance(id)).toMatchObject({ available: 0, periodExpiresAt: null });
+  expect(reads()).toBe(2);
+  await plugin.refresh(id);
+  expect(reads()).toBe(3);
+});
+
+test("concurrent subscription reads cannot let a slower response overwrite newer state", async () => {
+  const { id, wallet, sub, invoice, send, plan, stripeClient } = await fixture();
+  await send("invoice.paid", invoice);
+  const old = structuredClone(sub);
+  let first = true;
+  Object.assign(stripeClient.subscriptions, {
+    list: async () => {
+      if (!first) return { data: [], has_more: false };
+      first = false;
+      expect((await send("customer.subscription.deleted", { ...sub, status: "canceled" })).status).toBe(200);
+      return { data: [old], has_more: false };
+    },
+  });
+  expect((await send("customer.subscription.updated", old)).status).toBe(503);
+  expect((await send("customer.subscription.updated", old)).status).toBe(200);
+  expect(await plan()).toBe("free");
+  expect((await wallet.balance(id)).available).toBe(0);
+});
+
+test("unknown products and conflicting active subscriptions never replace valid access", async () => {
+  const { sub, item, subscriptions, invoice, send, plan, wallet, id, adapter } = await fixture();
+  await send("invoice.paid", invoice);
+  subscriptions.unshift({ ...sub, id: "sub_2" });
+  expect((await send("customer.subscription.updated", sub)).status).toBe(200);
+  expect(
+    await adapter.findOne({ model: "billingAccounts", where: [{ field: "userId", value: id }] }),
+  ).toMatchObject({
+    subscriptionId: sub.id,
+    subscriptionConflict: "web",
+  });
+  subscriptions.shift();
+  item.price.recurring.interval = "year";
+  expect((await send("customer.subscription.updated", sub)).status).toBe(503);
+  item.price.recurring.interval = "month";
+  item.price.product = "prod_unknown";
+  expect((await send("customer.subscription.updated", sub)).status).toBe(503);
+  expect(await plan()).toBe("pro");
+  expect((await wallet.balance(id)).available).toBe(60);
+});
+
+test("Stripe checkout and portal use the signed-in customer and server catalog", async () => {
+  const { stripeClient, id, send, sub, plan, request, headers, link, subscriptions } = await fixture();
+  const customer = sub.customer;
+  subscriptions.length = 0;
+  await link(null);
+  const customers: unknown[] = [],
+    checkouts: unknown[] = [],
+    portals: unknown[] = [];
+  Object.assign(stripeClient.customers, {
+    create: async (args: unknown, options: unknown) => {
+      customers.push({ args, options });
+      return { id: customer, livemode: false };
+    },
+  });
+  Object.assign(stripeClient.checkout.sessions, {
+    create: async (args: unknown) => {
+      checkouts.push(args);
+      return { id: "cs_1", url: "https://checkout.stripe.test/pay", livemode: false };
+    },
+    expire: async (id: string) => ({ id, status: "expired" }),
+    retrieve: async (id: string) => ({
+      id,
+      status: "open",
+      mode: "subscription",
+      livemode: false,
+      url: "https://checkout.stripe.test/pay",
+      line_items: { data: [{ price: { id: "price_pro_15" } }] },
+    }),
+  });
+  Object.assign(stripeClient.billingPortal.sessions, {
+    create: async (args: unknown) => {
+      portals.push(args);
+      return { url: "https://billing.stripe.test/portal", livemode: false };
+    },
+  });
+  const checkout = (body: unknown) => request("/stripe/checkout", body, headers);
+  const portal = () => request("/stripe/portal", {}, headers);
+  expect((await request("/stripe/checkout", { pack: "small" })).status).toBe(401);
+  expect((await request("/stripe/portal", {})).status).toBe(401);
+  expect((await portal()).status).toBe(404);
+  for (const body of [
+    { plan: "pro", interval: "week" },
+    { plan: "free", interval: "month" },
+    { pack: "small", quantity: 0 },
+    { pack: "large" },
+    { pack: "small", customer: "cus_other" },
+    { price: "price_pro_15", returnUrl: "https://another.example.org" },
+  ])
+    expect((await checkout(body)).status).toBe(400);
+  expect(customers).toHaveLength(0);
+  expect(await (await checkout({ subscription: "pro" })).json()).toEqual({
+    url: "https://checkout.stripe.test/pay",
+  });
+  expect((await checkout({ subscription: "pro" })).status).toBe(200);
+  expect((await checkout({ subscription: "basic" })).status).toBe(409);
+  subscriptions.push(sub);
+  expect((await checkout({ subscription: "plus" })).status).toBe(409);
+  expect((await checkout({ pack: "small", quantity: 2 })).status).toBe(200);
+  expect(customers).toEqual([
+    {
+      args: { email: "customer@example.org", metadata: { userId: id } },
+      options: { idempotencyKey: "betterlens-customer:" + id },
+    },
+  ]);
+  const base = { customer, success_url: returnUrl, cancel_url: returnUrl };
+  expect(checkouts).toEqual([
+    {
+      ...base,
+      cancel_url: expect.stringMatching(/^https:\/\/app\.example\.org\/billing\?cancelCheckout=[a-f0-9-]+$/),
+      mode: "subscription",
+      line_items: [{ price: "price_pro_15", quantity: 1 }],
+    },
+    { ...base, mode: "payment", line_items: [{ price: "price_pack", quantity: 2 }] },
+  ]);
+  expect(await (await portal()).json()).toEqual({ url: "https://billing.stripe.test/portal" });
+  expect(portals).toEqual([{ customer, return_url: returnUrl }]);
+  expect(await plan()).toBe("free");
+  expect((await send("customer.subscription.created", sub)).status).toBe(200);
+  expect(await plan()).toBe("pro");
+});
+
+test("Stripe customer links are unique, nullable and server owned", async () => {
+  const { adapter, user, sub, request } = await fixture();
+  const other = await user("other@example.org");
+  await user("another@example.org");
+  await expect(
+    adapter.create({
+      model: "billingAccounts",
+      data: { userId: other.id, stripeCustomerId: sub.customer },
+    }),
+  ).rejects.toThrow();
+  const signup = await request("/sign-up/email", {
+    email: "q@example.org",
+    name: "Q",
+    password: "local-only",
+    stripeCustomerId: "cus_self",
+  });
+  expect(signup.status).toBe(200);
+  expect((await signup.json()).user).not.toHaveProperty("stripeCustomerId");
+  expect(
+    await adapter.findOne({
+      model: "billingAccounts",
+      where: [{ field: "stripeCustomerId", value: "cus_self" }],
+    }),
+  ).toBeNull();
+});
+
+test("Stripe subscriptions without a wallet refresh access and retry failed provider reads", async () => {
+  const config = {
+    subscriptions: { pro: { credits: 0, stripe: { product: "prod_p1", price: "p1" } } },
+  };
+  const client = new Stripe("sk_test_mock", {
+    host: "127.0.0.1",
+    port: 1,
+    protocol: "http",
+    maxNetworkRetries: 0,
+  });
+  const webhookSecret = "whsec_local_test_only";
+  const billing = createBilling({
+    catalog: config,
+    providers: { stripe: { client, webhookSecret, live: false, returnUrl } },
+  });
+  const { user, request, adapter } = await setup([billing]);
+  const { id } = await user();
+  const where = [{ field: "userId", value: id }];
+  await adapter.create({ model: "billingAccounts", data: { userId: id, stripeCustomerId: "cus_1" } });
+  const sub = {
+    id: "sub_1",
+    customer: "cus_1",
+    livemode: false,
+    status: "active",
+    items: {
+      data: [
+        {
+          price: { id: "p1", product: "prod_p1", recurring: { interval: "month", interval_count: 1 } },
+          current_period_start: Math.floor(Date.now() / 1000),
+          current_period_end: Math.floor(Date.now() / 1000) + 3600,
+        },
+      ],
+    },
+  };
+  const send = async (type: string) => {
+    const body = { id: "evt_1", type, livemode: false, data: { object: sub } };
+    const signature = await client.webhooks.generateTestHeaderStringAsync({
+      payload: JSON.stringify(body),
+      secret: webhookSecret,
+    });
+    return request("/stripe/webhook", body, { "stripe-signature": signature });
+  };
+  Object.assign(client.subscriptions, { list: async () => ({ data: [sub], has_more: false }) });
+  expect((await send("customer.subscription.created")).status).toBe(200);
+  expect(await adapter.findOne({ model: "billingAccounts", where })).toMatchObject({ plan: "pro" });
+  Object.assign(client.subscriptions, {
+    list: async () => {
+      throw new Error("offline");
+    },
+  });
+  expect((await send("customer.subscription.deleted")).status).toBe(503);
+  expect((await send("invoice.paid")).status).toBe(200);
+  Object.assign(client.subscriptions, { list: async () => ({ data: [], has_more: false }) });
+  expect((await send("customer.subscription.deleted")).status).toBe(200);
+  expect(await adapter.findOne({ model: "billingAccounts", where })).toMatchObject({ plan: "free" });
+});
+
+test("a Stripe pack-only catalog can check out repeatedly without plan fields or a five-minute lock", async () => {
+  const client = new Stripe("sk_test_mock", {
+    host: "127.0.0.1",
+    port: 1,
+    protocol: "http",
+    maxNetworkRetries: 0,
+  });
+  const payments = createBilling({
+    catalog: { packs: { coins: { stripe: { product: "prod_top_up", price: "top_up" }, credits: 10 } } },
+    providers: { stripe: { client, webhookSecret: "whsec_test", returnUrl, live: false } },
+  });
+  const { request } = await setup([payments]);
+  const signup = await request("/sign-up/email", {
+    email: "packs@example.org",
+    name: "Test",
+    password: "local-only",
+  });
+  const headers = { cookie: signup.headers.get("set-cookie")!.split(";")[0]! };
+  Object.assign(client.customers, { create: async () => ({ id: "cus_1", livemode: false }) });
+  let calls = 0;
+  Object.assign(client.checkout.sessions, {
+    create: async (params: Stripe.Checkout.SessionCreateParams) => {
+      expect(params.mode).toBe("payment");
+      expect(params.line_items).toEqual([{ price: "top_up", quantity: 2 }]);
+      return { id: "cs_" + ++calls, livemode: false, url: "https://example.test/checkout" };
+    },
+  });
+  expect("checkoutId" in payments.schema.billingAccounts!.fields).toBe(false);
+  expect("plan" in payments.schema.billingAccounts!.fields).toBe(false);
+  expect("beginCheckout" in payments.endpoints).toBe(false);
+  for (let i = 0; i < 2; i++)
+    expect((await request("/stripe/checkout", { pack: "coins", quantity: 2 }, headers)).status).toBe(200);
+  expect(calls).toBe(2);
+});

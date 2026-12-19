@@ -1,0 +1,37 @@
+{
+  "name": "@betterlens/connector",
+  "version": "0.1.0",
+  "description": "Read-only Better Auth connector for BetterLens",
+  "type": "module",
+  "license": "MIT",
+  "author": "Quandelia",
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "prepack": "bun run build",
+    "test": "bun --no-env-file test"
+  },
+  "peerDependencies": {
+    "better-auth": "~1.7.30"
+  },
+  "dependencies": {
+    "zod": "^4.6.6"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/betterlens/plugins.git",
+    "directory": "packages/connector"
+  }
+}

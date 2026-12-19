@@ -1,0 +1,2 @@
+[licenses.pro]
+stripe = { product = "prod_license_pro", price = "price_pro_annual" }

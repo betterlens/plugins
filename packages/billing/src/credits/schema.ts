@@ -1,0 +1,128 @@
+import type { BetterAuthPlugin } from "better-auth";
+import { z } from "zod";
+
+export const operationId = z.uuidv7().toLowerCase();
+
+export class CreditError extends Error {
+  constructor(
+    public readonly code:
+      | "INSUFFICIENT_CREDITS"
+      | "CONFLICT"
+      | "UNKNOWN_USER"
+      | "UNKNOWN_RESERVATION"
+      | "EXPIRED"
+      | "OPERATION_EXPIRED"
+      | "OPERATION_IN_FUTURE",
+  ) {
+    super(code);
+  }
+}
+
+export function identifier(id: string) {
+  if (typeof id !== "string" || !id || id.length > 256 || id.trim() !== id || id.includes("\0"))
+    throw new TypeError("Invalid identifier");
+  return id;
+}
+
+export function signedAmount(value: number) {
+  if (!Number.isSafeInteger(value)) throw new RangeError("Invalid credit amount");
+  return value;
+}
+
+export function amount(value: number, allowZero = false) {
+  if (signedAmount(value) < (allowZero ? 0 : 1)) throw new RangeError("Invalid credit amount");
+  return value;
+}
+
+const owner = {
+  type: "string",
+  required: true,
+  references: { model: "user", field: "id", onDelete: "cascade" },
+} as const;
+
+// pg returns int8 as strings. Convert only if the integer is exact.
+const balanceUnits = {
+  type: "number",
+  bigint: true,
+  required: true,
+  transform: { output: (v: unknown) => signedAmount(Number(v)) },
+} as const;
+
+const units = {
+  ...balanceUnits,
+  transform: { output: (v: unknown) => amount(Number(v), true) },
+} as const;
+
+export const schema = {
+  billingWallets: {
+    fields: {
+      userId: { ...owner, unique: true },
+      permanentCredits: balanceUnits,
+      periodCredits: balanceUnits,
+      reservedCredits: units,
+      periodId: { type: "string", required: false },
+      periodExpiresAt: { type: "date", required: false },
+      touchedAt: { type: "date", required: true },
+    },
+  },
+  billingUsage: {
+    fields: {
+      userId: owner,
+      operationId: { type: "string", required: true },
+      periodId: { type: "string", required: false },
+      periodReserved: units,
+      permanentReserved: units,
+      status: { type: "string", required: true },
+      consumed: units,
+      expiresAt: { type: "date", required: true },
+      createdAt: { type: "date", required: true },
+    },
+    indexes: [
+      { fields: ["userId", "operationId"], unique: true },
+      { fields: ["userId", "status", "expiresAt"] },
+    ],
+  },
+  billingCreditPayments: {
+    fields: {
+      // Retain the payment key after deletion so a replay cannot credit a different account.
+      userId: {
+        type: "string",
+        required: false,
+        references: { model: "user", field: "id", onDelete: "set null" },
+      },
+      reference: { type: "string", required: true, unique: true },
+      periodId: { type: "string", required: false, unique: true },
+      amount: units,
+      packId: { type: "string", required: false },
+      quantity: { type: "number", required: false },
+      purchasedAt: { type: "date", required: false },
+      // A paid period may arrive before the subscription points at it.
+      pending: { type: "boolean", required: true },
+      refundAmount: units,
+      paymentAmount: units,
+      adjustedAt: units,
+    },
+    indexes: [{ fields: ["userId", "purchasedAt"] }],
+  },
+} satisfies BetterAuthPlugin["schema"];
+
+export interface Wallet {
+  userId: string;
+  periodCredits: number;
+  permanentCredits: number;
+  reservedCredits: number;
+  periodId: string | null;
+  periodExpiresAt: Date | null;
+}
+
+export interface Reservation {
+  userId: string;
+  operationId: string;
+  periodId: string | null;
+  periodReserved: number;
+  permanentReserved: number;
+  status: "pending" | "settled" | "released" | "expired";
+  consumed: number;
+  expiresAt: Date;
+  createdAt: Date;
+}

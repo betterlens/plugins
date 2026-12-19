@@ -1,0 +1,14 @@
+[subscriptions.pro]
+credits = 100
+stripe = { product = "prod_pro", price = "price_pro_monthly" }
+revenuecat = { ios = "pro_monthly", android = "pro:monthly" }
+
+[packs.small]
+credits = 50
+stripe = { product = "prod_credits_50", price = "price_credits_50" }
+revenuecat = { ios = "credits_50", android = "credits_50" }
+
+[packs.large]
+credits = 500
+stripe = { product = "prod_credits_500", price = "price_credits_500" }
+revenuecat = { ios = "credits_500", android = "credits_500" }

@@ -1,0 +1,162 @@
+import { storeKey } from "../../catalog.js";
+import { APIError, createAuthEndpoint } from "better-auth/api";
+import { z } from "zod";
+import { checkToken, requireToken } from "../../token.js";
+import { CreditError } from "../../credits/schema.js";
+import type { PlanSnapshot } from "../../subscriptions/index.js";
+import { productPlan, transactionId, type Purchase, type RevenueCatOptions } from "./subscription.js";
+
+const payload = z.object({
+  event: z.object({
+    type: z.string(),
+    environment: z.string().optional(),
+    app_user_id: z.string().optional(),
+    original_app_user_id: z.string().optional(),
+    aliases: z.array(z.string()).nullish(),
+    transferred_from: z.array(z.string()).optional(),
+    transferred_to: z.array(z.string()).optional(),
+    product_id: z.string().optional(),
+    store: z.string().optional(),
+    transaction_id: z.string().min(1).nullish(),
+    purchased_at_ms: z.int().positive().optional(),
+    expiration_at_ms: z.int().positive().nullish(),
+    is_family_share: z.boolean().optional(),
+    event_timestamp_ms: z.int().positive().optional(),
+    cancel_reason: z.string().nullish(),
+    price: z.number().nullish(),
+    price_in_purchased_currency: z.number().nullish(),
+    quantity: z.int().positive().default(1),
+  }),
+});
+
+type Event = z.output<typeof payload>["event"];
+
+/*
+ * Resolve the event to a local account before applying a purchase.
+ * Transfers refresh both accounts and leave credit receipts with their owner.
+ */
+export function webhook<P extends string>(
+  options: RevenueCatOptions<P>,
+  read: (userId: string, purchase?: Purchase) => Promise<PlanSnapshot<P> | null>,
+) {
+  checkToken(options.webhookToken);
+  const { subscriptions, wallet, userPrefix = "" } = options;
+  const { products, topUps } = options.catalog.revenuecat;
+  function localIds(ids: (string | undefined)[]) {
+    const users = new Set<string>();
+    for (const id of ids) {
+      if (!id?.startsWith(userPrefix) || id.startsWith("$RCAnonymousID:")) continue;
+      const user = id.slice(userPrefix.length);
+      if (user && !user.startsWith("$RCAnonymousID:")) users.add(user);
+    }
+    return [...users];
+  }
+
+  async function transfer(event: Event) {
+    if (!subscriptions) return;
+    if (!event.transferred_from || !event.transferred_to) throw new APIError("BAD_REQUEST");
+    for (const id of localIds([...event.transferred_from, ...event.transferred_to])) {
+      try {
+        await subscriptions.sync(id, "revenuecat", () => read(id));
+      } catch (error) {
+        // A transfer can include aliases of deleted users.
+        if (!(error instanceof CreditError && error.code === "UNKNOWN_USER")) throw error;
+      }
+    }
+  }
+
+  async function handle(userId: string, event: Event) {
+    const product = event.product_id;
+    const pack = product && event.store ? topUps[storeKey(event.store, product)] : undefined;
+    const plan = product && event.store ? productPlan(products, event.store, product) : undefined;
+    const price = event.price ?? event.price_in_purchased_currency;
+    const reference =
+      event.transaction_id && event.store
+        ? transactionId(options.environment, event.store, event.transaction_id)
+        : undefined;
+    const sync = (purchase?: Purchase) =>
+      subscriptions?.sync(userId, "revenuecat", () => read(userId, purchase));
+
+    switch (event.type) {
+      // Paid subscriptions can fund the matching period. The subscriber determines access.
+      case "INITIAL_PURCHASE":
+      case "RENEWAL":
+        if (!reference || !price || price < 0 || event.is_family_share || (product && !plan)) return sync();
+        return sync({
+          id: reference,
+          mapped: !!plan,
+          credits: !!plan && !!subscriptions?.hasCredits(plan),
+          starts: event.purchased_at_ms,
+          expires: event.expiration_at_ms ?? undefined,
+        });
+
+      // Packs never change subscription access.
+      case "NON_RENEWING_PURCHASE": {
+        if (!pack || price === 0) return;
+        const purchasedAt = event.purchased_at_ms ?? event.event_timestamp_ms;
+        if (price == null) throw new Error("Unconfirmed RevenueCat pack price for " + reference);
+        if (!reference || !purchasedAt || price < 0 || !Number.isSafeInteger(pack.credits * event.quantity))
+          throw new APIError("BAD_REQUEST");
+        await wallet!.commands.purchase(userId, reference, pack.credits * event.quantity, {
+          packId: pack.name,
+          quantity: event.quantity,
+          purchasedAt: new Date(purchasedAt),
+        });
+        return;
+      }
+
+      // Ordinary cancellation only updates access. Refunds affect the original receipt.
+      case "CANCELLATION":
+      case "REFUND_REVERSED": {
+        const reversed = event.type === "REFUND_REVERSED";
+        const refunded = event.cancel_reason === "CUSTOMER_SUPPORT" || (price ?? 0) < 0;
+        if (!wallet || (!refunded && !reversed)) return sync();
+        if (!reference || !event.event_timestamp_ms) throw new APIError("BAD_REQUEST");
+        const refund = {
+          reference,
+          refundAmount: reversed ? 0 : 1,
+          paymentAmount: 1,
+          adjustedAt: event.event_timestamp_ms,
+          existingOnly: !pack && !(plan && !!subscriptions?.hasCredits(plan)),
+        };
+        if (pack || !subscriptions) return wallet.refundReceipt(userId, refund);
+        return subscriptions.sync(userId, "revenuecat", () => read(userId), { refund });
+      }
+
+      case "EXPIRATION":
+      case "BILLING_ISSUE":
+      case "PRODUCT_CHANGE":
+      case "UNCANCELLATION":
+      case "SUBSCRIPTION_PAUSED":
+      case "SUBSCRIPTION_EXTENDED":
+      case "TEMPORARY_ENTITLEMENT_GRANT":
+        return sync();
+      default:
+        return;
+    }
+  }
+
+  return createAuthEndpoint("/revenuecat/webhook", { method: "POST", body: payload }, async (ctx) => {
+    requireToken(ctx.headers, options.webhookToken);
+    const { event } = ctx.body;
+    const unscopedTransfer = event.type === "TRANSFER" && event.environment === undefined;
+    if (event.type === "TEST" || (!unscopedTransfer && event.environment !== options.environment))
+      return ctx.json({ ignored: true });
+
+    try {
+      if (event.type === "TRANSFER") {
+        await transfer(event);
+      } else {
+        const ids = localIds([event.app_user_id, event.original_app_user_id, ...(event.aliases ?? [])]);
+        if (!ids[0]) return ctx.json({ ignored: true });
+        if (ids.length > 1) throw new APIError("CONFLICT", { message: "Ambiguous RevenueCat aliases" });
+        await handle(ids[0], event);
+      }
+      return ctx.json({ success: true });
+    } catch (error) {
+      if (error instanceof APIError) throw error;
+      ctx.context.logger.error("RevenueCat sync failed", error);
+      throw new APIError("SERVICE_UNAVAILABLE", { message: "Could not sync subscription" });
+    }
+  });
+}

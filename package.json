@@ -1,0 +1,23 @@
+{
+  "name": "betterlens-plugins",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "typecheck": "bun run --filter '*' typecheck && tsc --noEmit -p tests",
+    "build": "bun run --filter '*' build",
+    "test": "bun --no-env-file test",
+    "test:postgres": "bun --no-env-file run tests/postgres.ts",
+    "test:package": "bun --no-env-file run tests/pack.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "1.3.14",
+    "@types/pg": "^8",
+    "better-auth": "1.7.30",
+    "pg": "^8",
+    "typescript": "~6.0.3"
+  }
+}

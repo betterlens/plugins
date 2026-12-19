@@ -1,0 +1,101 @@
+# Credits
+
+A paid subscription can grant a monthly allowance. A pack adds permanent credits, even on a free account. A positive allowance or a pack enables the wallet automatically. A subscription with `credits = 0` grants access only.
+
+## Read the balance
+
+~~~ts
+const wallet = payments.credits;
+const balance = await wallet.balance(userId);
+~~~
+
+| Field | Example | Meaning |
+| --- | ---: | --- |
+| `periodCredits` | 20 | Unreserved credits left this month |
+| `permanentCredits` | 50 | Unreserved pack credits |
+| `reservedCredits` | 80 | Credits held for unfinished jobs |
+| `available` | 70 | Amount the user can spend now |
+
+Here the user started with 100 monthly credits and a 50-credit pack. The reservation already reduced `available`. Spending uses monthly credits first. `periodExpiresAt` is null when there is no active period.
+
+A balance read can release timed-out reservations and check an expired subscription. The first read of a new account returns the opening balance without creating a wallet.
+
+## Charge a job
+
+Generate a UUIDv7 on the backend with `Bun.randomUUIDv7()` when creating each job. Save it with the job before the first wallet call. Reuse that ID on every retry.
+
+For a fixed cost of 5 credits, charge once with `await wallet.consume(userId, job.id, 5)`.
+
+For a variable cost, reserve the maximum and settle the actual amount.
+
+~~~ts
+const hold = await wallet.reserve(userId, job.id, 80);
+if (hold.status === "pending" && !hold.replayed) {
+  // The job completed and used 30 credits.
+  await wallet.settle(userId, job.id, 30);
+}
+~~~
+
+Settlement accepts 0 through the reserved amount. In the example it returns 50 credits, bringing `available` to 120. On job failure, call `await wallet.release(userId, job.id)`. Unused monthly credits only return to their original period.
+
+If a response is lost, retry the same operation with the same amounts. A matching receipt returns `replayed: true` and the current balance. Check your job state before resuming work. A conflicting amount fails. New spending fails with `INSUFFICIENT_CREDITS` when the available balance is too low.
+
+## Timeouts and retries
+
+| Setting under `credits` | Default | Effect |
+| --- | --- | --- |
+| `reservationTimeoutSeconds` | 900 | A pending reservation expires after this many seconds. Maximum 86,400. |
+| `idempotencyHours` | 24 | Retry window for spending operations, in positive whole hours. |
+
+Expired reservations are released on the next wallet operation. Late settlement fails. A pending reservation keeps its own deadline.
+
+Wallet writes clean up completed usage receipts after the retry window measured from first acceptance. Payment references and refunds are stored separately. Without a receipt, `reserve` and `consume` check the UUID timestamp. An old ID fails with `OPERATION_EXPIRED` and a future ID with `OPERATION_IN_FUTURE`. Both return HTTP 409. Invalid UUIDs return HTTP 400.
+
+To allow two days of retries, set `credits: { idempotencyHours: 48 }`. Keep the original deadline for jobs already in progress. Increasing the window can make a previously deleted operation ID eligible again.
+
+## Payments and refunds
+
+- A verified first payment or renewal replaces the monthly allowance once. A payment received early waits for its period. Trials, free months and prorations grant no credits. A paid introductory month qualifies.
+- A paid pack adds its size times the quantity. Duplicate payments and refunds have no further effect. A refund arriving first is applied when its payment arrives.
+- A refund debits the original balance and leaves outstanding reservations unchanged. Available credits can become negative. Partial refunds use the cumulative refunded fraction, rounded down to whole credits. A reversal restores the difference.
+- A monthly balance, including a deficit, stops counting when access to that period ends. Reconfirming the same period does not refill it. A new paid month starts with its full allowance. Permanent balances and deficits carry forward.
+
+### Example of a pack refund during a job
+
+| Event | Available | Reserved |
+| --- | ---: | ---: |
+| Buy 100 credits | 100 | 0 |
+| Reserve 80 | 20 | 80 |
+| Refund the entire pack | −80 | 80 |
+| Settle the job for 30 | −30 | 0 |
+| Buy another 100 credits | 70 | 0 |
+
+## Separate backend
+
+Set `credits.serviceToken` on the server to enable the POST routes. Use a separate random secret of at least 32 printable ASCII characters without spaces. Send `Authorization: Bearer <serviceToken>` from the backend. Keep the token out of client apps.
+
+| Route under `/api/auth` | Input |
+| --- | --- |
+| GET `/credits/balance` | Signed-in user's session |
+| POST `/credits/pack-stats` | `userId`, `days` |
+| POST `/credits/reserve` or `/credits/consume` | `userId`, `operationId`, `amount` |
+| POST `/credits/settle` | `userId`, `operationId`, `actual` |
+| POST `/credits/release` | `userId`, `operationId` |
+
+`await wallet.packStats(userId, { days: 30 })` counts gross purchases. Two 50-credit packs count as `{ packs: 2, credits: 100 }` even after a refund. Your app decides whether to limit purchases.
+
+## Standalone wallet
+
+Register `const payments = billing({ credits: {} })` in Better Auth for a wallet without a catalog or payment provider. Only this mode accepts `initialCredits`, which defaults to zero.
+
+After Better Auth initializes, trusted server code can fund the wallet. Use a unique payment reference and reuse it for the corresponding refund.
+
+~~~ts
+const wallet = payments.credits;
+await wallet.purchase(userId, "order_123", 50);
+await wallet.refund(userId, "order_123");
+~~~
+
+Use `wallet.renew(userId, { id, amount, expiresAt })` for a period with a unique ID and a future expiry date. For provider purchases, [webhooks](providers.md#stripe-webhook) apply payments and refunds automatically.
+
+[Back to setup](../README.md)
