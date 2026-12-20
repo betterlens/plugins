@@ -1,10 +1,12 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import root from "../package.json" with { type: "json" };
 import billing from "../packages/billing/package.json" with { type: "json" };
 import connector from "../packages/connector/package.json" with { type: "json" };
 import waitlist from "../packages/waitlist/package.json" with { type: "json" };
+
+/* Build each archive once and exercise it from an isolated consumer. */
 
 const dir = mkdtempSync(join(tmpdir(), "betterlens-consumer-"));
 function run(args: string[], cwd = dir) {
@@ -65,6 +67,8 @@ const setup = `
   }
   const config={database:db,baseURL:"http://localhost:3000",secret:"local-only-betterlens-consumer-1234",telemetry:{enabled:false},emailAndPassword:{enabled:true}};
 `;
+/* Standalone and combined plugin installations */
+
 try {
   const packedWaitlist = pack("waitlist");
   dependencies[waitlist.name] = packedWaitlist;
@@ -195,6 +199,7 @@ try {
     deepStrictEqual((await summary.json()).total,0);
     db.close();`,
   );
+  // Check documentation inside the installed packages.
   for (const name of [billing.name, connector.name, waitlist.name]) {
     const path = join(dir, "node_modules", name);
     if (readFileSync(join(path, "LICENSE"), "utf8") !== readFileSync("LICENSE", "utf8"))
@@ -214,6 +219,14 @@ try {
     }
   }
   console.log("All plugins with Stripe and documentation passed");
+
+  const destination = process.argv[2];
+  if (destination) {
+    mkdirSync(destination, { recursive: true });
+    for (const file of readdirSync(dir).filter((file) => file.endsWith(".tgz"))) {
+      copyFileSync(join(dir, file), join(destination, file));
+    }
+  }
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

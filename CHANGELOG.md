@@ -1,0 +1,7 @@
+# Changelog
+
+## 0.1.0
+
+- **Connector** provides read-only Better Auth views. Billing, waitlist access and partial name search are opt-in.
+- **Billing** supports subscriptions, credit packs and recurring device licenses. Use Stripe for web payments and RevenueCat for mobile subscriptions and credit packs.
+- **Waitlist** registers email addresses with rate limits and optional locale information. A signup creates no user account.

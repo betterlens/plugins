@@ -8,17 +8,17 @@ Independent server plugins for Better Auth. Install only the packages your appli
 | [@betterlens/billing](packages/billing/README.md) | Account plans, permanent credit packs and recurring device licenses | Only the enabled billing features |
 | [@betterlens/waitlist](packages/waitlist/README.md) | Public email registration with per-IP and per-instance limits | One waitlist table |
 
-## Try a package locally
+## Install
 
-The install commands below assume the packages are available from your registry. Before publication, create a local archive from the repository root. For example, to try the waitlist plugin, run
+Choose the plugins you need in your Better Auth service. Each package works on its own.
 
 ```sh
-bun install --frozen-lockfile
-cd packages/waitlist
-bun pm pack
+bun add @betterlens/connector
+bun add @betterlens/billing
+bun add @betterlens/waitlist
 ```
 
-In your Better Auth app, run `bun add /path/to/betterlens-waitlist-0.1.0.tgz` using the archive path printed by Bun. Repeat with `packages/connector` or `packages/billing` as needed.
+Keep connector keys and payment credentials on the server. Review the [security policy](SECURITY.md) before reporting a security issue.
 
 ## Waitlist
 
@@ -71,6 +71,12 @@ bun run test
 bun run test:postgres
 bun run test:package
 ```
+
+## Releases
+
+All three packages share a version. Update them together and record changes in the [changelog](CHANGELOG.md). Tag a reviewed commit on `production` as `vX.Y.Z`. CI tests the archives, stages them on npm and prepares a draft GitHub release. Review all three packages and approve them on npm with 2FA before publishing the GitHub release.
+
+To try the same archives locally, run `bun run test:package artifacts` at the repository root and install the desired `.tgz` files from `artifacts/` in a consumer project.
 
 ## License
 
