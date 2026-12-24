@@ -36,7 +36,7 @@ if (hold.status === "pending" && !hold.replayed) {
 }
 ~~~
 
-Settlement accepts 0 through the reserved amount. In the example it returns 50 credits, bringing `available` to 120. On job failure, call `await wallet.release(userId, job.id)`. Unused monthly credits only return to their original period.
+Settlement charges actual usage, including amounts above the reservation. Excess uses remaining credits from the original active period first, then permanent credits, which can become negative. In the example it returns 50 credits, bringing `available` to 120. On job failure, call `await wallet.release(userId, job.id)`. Unused monthly credits only return to their original period.
 
 If a response is lost, retry the same operation with the same amounts. A matching receipt returns `replayed: true` and the current balance. Check your job state before resuming work. A conflicting amount fails. New spending fails with `INSUFFICIENT_CREDITS` when the available balance is too low.
 

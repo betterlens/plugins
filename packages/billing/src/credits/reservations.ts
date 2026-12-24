@@ -79,8 +79,15 @@ export async function finish(tx: Tx, w: Wallet, now: Date, id: string, actual: n
     if (r.status !== status || r.consumed !== consumed) throw new CreditError("CONFLICT");
     return receipt(w, r, true, now);
   }
-  if (consumed > r.periodReserved + r.permanentReserved) throw new CreditError("CONFLICT");
-  giveBack(w, r, consumed);
+  const held = r.periodReserved + r.permanentReserved;
+  giveBack(w, r, Math.min(consumed, held));
+  if (consumed > held) {
+    const excess = consumed - held;
+    const monthly = r.periodId === w.periodId ? Math.max(0, balance(w, now).periodCredits) : 0;
+    const fromPeriod = Math.min(monthly, excess);
+    w.periodCredits -= fromPeriod;
+    w.permanentCredits -= excess - fromPeriod;
+  }
   await tx.update({ model: "billingUsage", where, update: { status, consumed } });
   return receipt(w, { ...r, status, consumed }, false, now);
 }

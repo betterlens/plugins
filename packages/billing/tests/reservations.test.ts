@@ -87,17 +87,27 @@ test("concurrent duplicate reservations, purchases and settlements apply once", 
   await expect(wallet.settle(id, op, 4)).rejects.toThrow("CONFLICT");
 });
 
-test("partially settle a hold across buckets, reject overspend and conflicting retries", async () => {
+test("partially settle a hold across buckets and reject conflicting retries", async () => {
   const { wallet, id, time } = await fixture();
   await wallet.renew(id, { id: "month1", amount: 5, expiresAt: new Date(+time.now() + 5000) });
   const op = time.operationId();
   expect(await wallet.reserve(id, op, 12)).toMatchObject({ available: 3, periodCredits: 0 });
   await expect(wallet.reserve(id, op, 10)).rejects.toThrow("CONFLICT");
-  await expect(wallet.settle(id, op, 13)).rejects.toThrow("CONFLICT");
   expect(await wallet.settle(id, op, 2)).toMatchObject({ periodCredits: 3, permanentCredits: 10 });
   const secondOp = time.operationId();
   await wallet.reserve(id, secondOp, 9);
   expect(await wallet.settle(id, secondOp, 5)).toMatchObject({ periodCredits: 0, permanentCredits: 8 });
+});
+
+test("settle above the hold spends remaining period credits then permits a deficit once", async () => {
+  const { wallet, id, time } = await fixture();
+  await wallet.renew(id, { id: "month", amount: 20, expiresAt: new Date(+time.now() + 5000) });
+  const op = time.operationId();
+  await wallet.reserve(id, op, 16);
+  const result = await wallet.settle(id, op, 31);
+  expect(result).toMatchObject({ consumed: 31, periodCredits: 0, available: -1, reservedCredits: 0 });
+  expect(await wallet.settle(id, op, 31)).toMatchObject({ available: -1, replayed: true });
+  await expect(wallet.reserve(id, time.operationId(), 1)).rejects.toThrow("INSUFFICIENT_CREDITS");
 });
 
 test("release after renewal restores only the permanent part", async () => {
