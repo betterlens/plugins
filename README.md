@@ -74,7 +74,7 @@ bun run test:package
 
 ## Releases
 
-All three packages share a version. Update them together and record changes in the [changelog](CHANGELOG.md). Tag a reviewed commit on `production` as `vX.Y.Z`. CI tests the archives, stages them on npm and prepares a draft GitHub release. Review all three packages and approve them on npm with 2FA before publishing the GitHub release.
+Update the version of each changed package and record it in the [changelog](CHANGELOG.md). Tag a reviewed commit on `production` as `vX.Y.Z`. CI tests all archives and stages those matching the tag on npm. Approve the staged packages on npm with 2FA before publishing the GitHub release.
 
 To try the same archives locally, run `bun run test:package artifacts` at the repository root and install the desired `.tgz` files from `artifacts/` in a consumer project.
 

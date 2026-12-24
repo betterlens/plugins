@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- **Billing** settles actual usage above a reservation, including when the available balance becomes negative. Replaying a settlement with the same amount returns its original receipt.
+
 ## 0.1.0
 
 - **Connector** provides read-only Better Auth views. Billing, waitlist access and partial name search are opt-in.
