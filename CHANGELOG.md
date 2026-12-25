@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.3
+
+- Release Billing 0.1.3, Connector 0.1.1 and Waitlist 0.1.1 through npm trusted publishing. No runtime changes.
+
 ## 0.1.2
 
 - **Billing** accepts RevenueCat test webhooks that send `null` for `is_family_share`.

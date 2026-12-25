@@ -1,6 +1,6 @@
 {
   "name": "@betterlens/billing",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Better Auth plugin for account plans, credit packs and recurring device licenses",
   "type": "module",
   "license": "MIT",
