@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- **Billing** accepts RevenueCat test webhooks that send `null` for `is_family_share`.
+
 ## 0.1.1
 
 - **Billing** settles actual usage above a reservation, including when the available balance becomes negative. Replaying a settlement with the same amount returns its original receipt.

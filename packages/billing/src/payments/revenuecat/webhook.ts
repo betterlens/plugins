@@ -20,7 +20,7 @@ const payload = z.object({
     transaction_id: z.string().min(1).nullish(),
     purchased_at_ms: z.int().positive().optional(),
     expiration_at_ms: z.int().positive().nullish(),
-    is_family_share: z.boolean().optional(),
+    is_family_share: z.boolean().nullish(),
     event_timestamp_ms: z.int().positive().optional(),
     cancel_reason: z.string().nullish(),
     price: z.number().nullish(),

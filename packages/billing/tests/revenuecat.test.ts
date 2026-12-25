@@ -118,6 +118,7 @@ async function fixture() {
 test("RevenueCat authenticates requests and scopes environment and app before lookup", async () => {
   const { send, calls, id } = await fixture();
   expect((await send("RENEWAL", {}, "wrong")).status).toBe(401);
+  expect((await send("TEST", { is_family_share: null })).status).toBe(200);
   expect((await send("RENEWAL", { environment: "PRODUCTION" })).status).toBe(200);
   expect((await send("RENEWAL", { app_user_id: "other:" + id })).status).toBe(200);
   await send("TRANSFER", { transferred_from: ["other:" + id], transferred_to: ["$RCAnonymousID:abc"] });
