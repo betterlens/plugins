@@ -46,7 +46,7 @@ async function fixture(teams: boolean) {
     telemetry: { enabled: false },
     rateLimit: { enabled: false },
     plugins: [
-      connector({ apiKey: key, billing: teams, experimentalNameSearch: teams }),
+      connector({transport: "http", apiKey: key, billing: teams, experimentalNameSearch: teams }),
       ...(teams ? [organization(), wallet] : []),
     ],
   };

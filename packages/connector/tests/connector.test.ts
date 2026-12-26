@@ -10,8 +10,8 @@ const headers = { authorization: "Bearer " + key };
 const base = "/betterlens/";
 
 test("only the dedicated key grants read access, even to a signed-in user", async () => {
-  expect(() => connector({ apiKey: "short" })).toThrow();
-  const plugin = connector({ apiKey: key });
+  expect(() => connector({transport: "http", apiKey: "short" })).toThrow();
+  const plugin = connector({transport: "http", apiKey: key });
   expect("schema" in plugin).toBe(false);
   const { request } = await setup([plugin]);
   const signup = await request("/sign-up/email", {
@@ -80,8 +80,8 @@ test("only the dedicated key grants read access, even to a signed-in user", asyn
 
 test("waitlist requires both the plugin and explicit connector opt-in", async () => {
   for (const plugins of [
-    [connector({ apiKey: key }), waitlist()],
-    [connector({ apiKey: key, waitlist: true })],
+    [connector({transport: "http", apiKey: key }), waitlist()],
+    [connector({transport: "http", apiKey: key, waitlist: true })],
   ]) {
     const { request } = await setup(plugins);
     const get = (path: string) => request(base + path, undefined, headers);
@@ -92,7 +92,7 @@ test("waitlist requires both the plugin and explicit connector opt-in", async ()
 });
 
 test("waitlist reads are authorized, paginated and independent of user signups", async () => {
-  const { request, adapter } = await setup([waitlist(), connector({ apiKey: key, waitlist: true })]);
+  const { request, adapter } = await setup([waitlist(), connector({transport: "http", apiKey: key, waitlist: true })]);
   const get = (path: string) => request(base + path, undefined, headers);
   expect((await (await get("features")).json()).waitlist).toBe(true);
   for (const path of ["waitlist", "waitlist/overview"]) {
@@ -135,7 +135,7 @@ test("waitlist reads are authorized, paginated and independent of user signups",
 });
 
 test("name searches are explicit, bounded and never sort, count or page through matches", async () => {
-  const { adapter, user, request } = await setup([connector({ apiKey: key, experimentalNameSearch: true })]);
+  const { adapter, user, request } = await setup([connector({transport: "http", apiKey: key, experimentalNameSearch: true })]);
   const get = (path: string) => request(base + path, undefined, headers);
   expect((await (await get("features")).json()).nameSearch).toBe(true);
   for (let i = 0; i < 26; i++) await user(i + "@example.org");
@@ -180,7 +180,7 @@ test("name searches are explicit, bounded and never sort, count or page through 
 });
 
 test("filtered users, sessions, counts and organizations only expose approved fields", async () => {
-  const { request, user, adapter } = await setup([connector({ apiKey: key }), organization()]);
+  const { request, user, adapter } = await setup([connector({transport: "http", apiKey: key }), organization()]);
   const { id } = await user("demo@example.org");
   await user("other@example.org");
   const now = new Date();
@@ -245,7 +245,7 @@ test("filtered users, sessions, counts and organizations only expose approved fi
 for (const storeSessionInDatabase of [false, true]) {
   test("secondary storage with SQL sessions " + storeSessionInDatabase, async () => {
     const { secondaryStorage } = sessionStorage();
-    const { request } = await setup([connector({ apiKey: key })], undefined, {
+    const { request } = await setup([connector({transport: "http", apiKey: key })], undefined, {
       secondaryStorage,
       session: { storeSessionInDatabase },
     });
@@ -279,7 +279,7 @@ for (const storeSessionInDatabase of [false, true]) {
 test("billing visibility is opt-in and never creates a wallet or releases an expired hold", async () => {
   for (const enabled of [false, true]) {
     const bill = billing({ credits: { initialCredits: 10, reservationTimeoutSeconds: 1 } });
-    const { user, request, adapter } = await setup([connector({ apiKey: key, billing: enabled }), bill]);
+    const { user, request, adapter } = await setup([connector({transport: "http", apiKey: key, billing: enabled }), bill]);
     const { id } = await user();
     const read = () => request(base + "billing?userId=" + id, undefined, headers);
     expect((await read()).status).toBe(enabled ? 200 : 404);
@@ -321,7 +321,7 @@ test("mobile-only billing exposes stored plans without a Stripe column, wallet, 
       },
     },
   });
-  const visibility = connector({ apiKey: key, billing: true });
+  const visibility = connector({transport: "http", apiKey: key, billing: true });
   const { request, adapter, user } = await setup([mobile, visibility]);
   expect("billingWallets" in mobile.schema).toBe(false);
   expect("stripeCheckoutSessionId" in mobile.schema.billingAccounts!.fields).toBe(false);
@@ -377,7 +377,7 @@ test("mobile-only billing exposes stored plans without a Stripe column, wallet, 
 
 /* The number of reads must stay independent of the size of the tables. */
 test("overview, directory and detail have fixed query budgets even with many linked accounts", async () => {
-  const { request, adapter, user } = await setup([connector({ apiKey: key })]);
+  const { request, adapter, user } = await setup([connector({transport: "http", apiKey: key })]);
   const { id } = await user();
   const now = new Date();
   for (let i = 0; i < 501; i++) {
@@ -470,7 +470,7 @@ test("Stripe customers with only packs, licenses or an open checkout are not sub
     providers: { stripe },
     credits: { now: time.now },
   });
-  const { adapter, user, request } = await setup([bill, connector({ apiKey: key, billing: true })]);
+  const { adapter, user, request } = await setup([bill, connector({transport: "http", apiKey: key, billing: true })]);
   const read = async (path: string) => (await request(base + "billing" + path, undefined, headers)).json();
   const pack = await user("pack@example.org");
   const license = await user("desktop@example.org");
@@ -505,7 +505,7 @@ test("Stripe customers with only packs, licenses or an open checkout are not sub
 
 test("license-only projects show active licenses without payment references or extra billing features", async () => {
   const plugin = licensePlugin();
-  const { request, adapter, user } = await setup([connector({ apiKey: key, billing: true }), plugin]);
+  const { request, adapter, user } = await setup([connector({transport: "http", apiKey: key, billing: true }), plugin]);
   const { id } = await user();
   const read = async (path: string) => (await request(base + path, undefined, headers)).json();
   expect(await read("features")).toMatchObject({ plans: false, credits: false, licenses: true });
@@ -560,7 +560,7 @@ test("billing pages use two bounded reads, including reverse pagination and expi
       revenuecat: { apiKey: "test", environment: "SANDBOX", entitlement: "paid", webhookToken: token },
     },
   });
-  const { adapter, request, user } = await setup([bill, connector({ apiKey: key, billing: true })]);
+  const { adapter, request, user } = await setup([bill, connector({transport: "http", apiKey: key, billing: true })]);
   const expiry = new Date(Date.now() + 86400000);
   for (let i = 0; i < 27; i++) {
     const { id: userId } = await user("test" + i + "@example.org");
@@ -616,7 +616,7 @@ test("billing pages use two bounded reads, including reverse pagination and expi
 test("license cursors cover large owners with two bounded reads and no counts or writes", async () => {
   const { adapter, request, user } = await setup([
     licensePlugin(),
-    connector({ apiKey: key, billing: true }),
+    connector({transport: "http", apiKey: key, billing: true }),
   ]);
   const owner = await user();
   const other = await user("second@example.org");
@@ -683,7 +683,7 @@ test("license cursors cover large owners with two bounded reads and no counts or
 });
 
 test("billing reads share a per-instance limit before hitting the database", async () => {
-  const { adapter, request } = await setup([licensePlugin(), connector({ apiKey: key, billing: true })]);
+  const { adapter, request } = await setup([licensePlugin(), connector({transport: "http", apiKey: key, billing: true })]);
   const reads = spyOn(adapter, "findMany");
   const start = Date.now();
   onTestFinished(() => setSystemTime());
@@ -697,7 +697,7 @@ test("billing reads share a per-instance limit before hitting the database", asy
 });
 
 test("a busy connector rejects excess reads and releases slots on completion", async () => {
-  const { adapter, request } = await setup([connector({ apiKey: key })]);
+  const { adapter, request } = await setup([connector({transport: "http", apiKey: key })]);
   const gate = Promise.withResolvers<void>();
   const full = Promise.withResolvers<void>();
   let started = 0;

@@ -50,7 +50,7 @@ export const payments = billing({
 export const auth = betterAuth({
   database,
   plugins: [
-    connector({ apiKey: Bun.env.BETTERLENS_API_KEY!, billing: true }),
+    connector({ apiKey: process.env.BETTERLENS_CONNECTOR_KEY!, billing: true }),
     payments,
   ],
 });

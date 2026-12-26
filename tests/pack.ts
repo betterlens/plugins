@@ -99,7 +99,7 @@ try {
     setup +
       `
     import {connector} from "@betterlens/connector";
-    const options={...config,plugins:[connector({apiKey:"local-only-betterlens-connector-1234"})]};
+    const options={...config,plugins:[connector({transport: "http",apiKey:"local-only-betterlens-connector-1234"})]};
     await (await getMigrations(options)).runMigrations();
     const auth=betterAuth(options);
     checkTables();
@@ -170,7 +170,7 @@ try {
     const privateKey=generateKeyPairSync("ed25519").privateKey.export({format:"pem",type:"pkcs8"}).toString();
     const licensing=billing({catalog,providers:{stripe},licenses:{privateKey,product:"desktop"}});
     const key="local-only-betterlens-connector-1234";
-    const licenseAuth=betterAuth({...config,plugins:[licensing,connector({apiKey:key,billing:true,experimentalNameSearch:true})]});
+    const licenseAuth=betterAuth({...config,plugins:[licensing,connector({transport: "http",apiKey:key,billing:true,experimentalNameSearch:true})]});
     const client=createAuthClient({plugins:[InferServerPlugin<typeof licenseAuth,"betterlens-billing">()]});
     type Order = Parameters<typeof client.stripe.checkout>[0];
     const valid:Order={license:"pro"};
@@ -190,7 +190,7 @@ try {
     const plugin=billing({catalog:{subscriptions:{pro}},providers:{
       stripe,
       revenuecat:{entitlement:"paid",apiKey:"test",environment:"SANDBOX",webhookToken:"local-only-betterlens-webhook-1234"}}});
-    const options={...config,plugins:[plugin,waitlist(),connector({apiKey:key,waitlist:true})]};
+    const options={...config,plugins:[plugin,waitlist(),connector({transport: "http",apiKey:key,waitlist:true})]};
     await (await getMigrations(options)).runMigrations();
     const auth=betterAuth(options);
     if(!auth.api.beginCheckout || !auth.api.stripeCheckout || !auth.api.stripePortal || !auth.api.stripeWebhook || !auth.api.revenueCatWebhook)throw Error("Missing endpoints");

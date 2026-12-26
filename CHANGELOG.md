@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.0
+
+- **Connector** opens a WebSocket and accepts signed reads by default. For serverless functions or existing HTTP projects, explicitly set `transport: "http"`. See the [setup guide](packages/connector/README.md).
+
 ## 0.1.3
 
 - Release Billing 0.1.3, Connector 0.1.1 and Waitlist 0.1.1 through npm trusted publishing. No runtime changes.

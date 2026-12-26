@@ -1,6 +1,6 @@
 # @betterlens/connector
 
-Give BetterLens read-only views of a Better Auth project. The connector uses the application's Better Auth adapter. It adds no tables, runs no migrations, and never opens an outbound connection to BetterLens.
+Give BetterLens read-only views of a Better Auth project. The connector uses the application's Better Auth adapter. It opens an outbound WebSocket to BetterLens and uses your existing tables. No migration or public URL is required.
 
 ## Install
 
@@ -12,9 +12,9 @@ bun add @betterlens/connector
 
 ## Connect a project
 
-1. Generate a dedicated random key for the project, for instance with `openssl rand -hex 32`. Store it in your server's secret manager. Use 32–256 printable ASCII characters without spaces. Keep this key separate from Better Auth, billing, and payment provider secrets.
-2. Register the server plugin. It works independently of the billing and waitlist packages.
-3. In BetterLens, add the project's full Better Auth base URL, such as `https://app.example.org/api/auth`, and the same key. BetterLens needs HTTPS access to this path on port 443. Test the connection and save.
+1. Choose **Add project** in BetterLens. Name it, create it and copy the server variable shown once. Use a separate key per environment.
+2. Store `BETTERLENS_CONNECTOR_KEY` in your server's secret manager. Keep it out of Git and browser bundles.
+3. Register the server plugin and start your application. The dashboard opens when the connector comes online.
 
 ```ts
 import { betterAuth } from "better-auth";
@@ -23,15 +23,21 @@ import { database } from "./database.js";
 
 export const auth = betterAuth({
   database,
-  plugins: [connector({ apiKey: Bun.env.BETTERLENS_API_KEY! })],
+  plugins: [connector({ apiKey: process.env.BETTERLENS_CONNECTOR_KEY! })],
 });
 ```
 
-The key grants access to the project views below, including personal data. Never put it in a browser bundle. Rotate the key by changing the server secret and updating the project's URL and key together in BetterLens. Removing a stored connection in BetterLens leaves the plugin installed. To disable access at the source, remove the plugin or rotate its key.
+The connector opens `wss://ws.betterlens.dev/connection/websocket` and verifies the signature, destination and expiration of each read. Up to two instances stay connected per project. Extra replicas wait two to five minutes between attempts. A read goes to one instance only. Use separate projects for local development and production.
 
-## HTTP views
+To rotate the key, choose **Edit → Rotate key** and restart the server with the new variable. To disable the connector, remove the plugin.
 
-Each route is a GET under the Better Auth base path. BetterLens sends `Authorization: Bearer <project key>`. Browser sessions cannot grant access. Responses use `Cache-Control: private, no-store`. Keep authorization headers and search terms out of access logs.
+## Short-lived serverless functions
+
+For functions that cannot hold a connection open, use `connector({ apiKey, transport: "http" })`. Generate a random secret with `openssl rand -hex 32`. In **Connection options** choose **Serverless (HTTP)**, enter the same key and the public Better Auth base URL (for example `https://app.example.org/api/auth`). Anyone with that key can read the exposed views over HTTPS. To rotate it, update your server and edit the URL and key in BetterLens.
+
+## Read-only views
+
+Both transports support the same reads. Only HTTP mode exposes the routes below. Each route is a GET under the Better Auth base path. BetterLens sends `Authorization: Bearer <project key>`. Browser sessions cannot grant access. Responses use `Cache-Control: private, no-store`. Keep authorization headers and search terms out of access logs.
 
 | Route | Returned data |
 | --- | --- |
@@ -71,7 +77,7 @@ CREATE INDEX CONCURRENTLY user_name_trgm_idx ON "user" USING GIN (name gin_trgm_
 Check the query plan with your adapter and representative data, including searches with no matches. The 25-result cap limits what comes back. The database may still scan more rows, even with an index. Leave the feature off if that cost is unacceptable.
 
 ```ts
-connector({ apiKey: Bun.env.BETTERLENS_API_KEY!, experimentalNameSearch: true })
+connector({ apiKey: process.env.BETTERLENS_CONNECTOR_KEY!, experimentalNameSearch: true })
 ```
 
 The connector advertises `nameSearch: true` in `/betterlens/features`. In **Users**, choose **Name** and press Enter or click Search. Exact email and ID lookups never trigger a name search.

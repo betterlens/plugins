@@ -1,6 +1,6 @@
 {
   "name": "@betterlens/connector",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Read-only Better Auth connector for BetterLens",
   "type": "module",
   "license": "MIT",
@@ -27,11 +27,16 @@
     "better-auth": "~1.7.30"
   },
   "dependencies": {
+    "centrifuge": "^5.9.0",
+    "ws": "^8.23.4",
     "zod": "^4.6.6"
   },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/betterlens/plugins.git",
     "directory": "packages/connector"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
   }
 }

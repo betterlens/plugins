@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import type { BetterAuthPlugin } from "better-auth";
+import type { AuthContext, BetterAuthPlugin } from "better-auth";
 import { APIError, createAuthEndpoint, createAuthMiddleware } from "better-auth/api";
 import { z } from "zod";
 import {
@@ -16,6 +16,7 @@ import { detail, filters, overview, pagination, registrations, users, waitlistEn
 
 export interface ConnectorOptions {
   apiKey: string;
+  transport?: "websocket" | "http";
   billing?: boolean;
   waitlist?: boolean;
   /**
@@ -26,23 +27,18 @@ export interface ConnectorOptions {
   experimentalNameSearch?: boolean;
 }
 
-export function connector({ apiKey, billing = false, waitlist, experimentalNameSearch }: ConnectorOptions) {
+export function connector({ apiKey, transport = "websocket", billing = false, waitlist, experimentalNameSearch }: ConnectorOptions) {
   if (typeof apiKey !== "string" || !/^[!-~]{32,256}$/.test(apiKey))
     throw new TypeError("Use a dedicated connector key of 32 to 256 printable characters");
-  const expected = Buffer.from("Bearer " + apiKey);
-  const authorize = createAuthMiddleware(async (ctx) => {
-    ctx.setHeader("Cache-Control", "private, no-store");
-    const actual = Buffer.from(ctx.headers?.get("authorization") ?? "");
-    if (actual.length !== expected.length || !timingSafeEqual(actual, expected))
-      throw new APIError("UNAUTHORIZED");
-    const plugins = ctx.context.options.plugins ?? [];
+  function capabilities(context: AuthContext) {
+    const plugins = context.options.plugins ?? [];
     const plugin: (BetterAuthPlugin & { billingViews?: BillingViews }) | undefined = billing
       ? plugins.find((p) => p.id === "betterlens-billing")
       : undefined;
     const views = plugin?.billingViews;
     const features = {
       nameSearch: experimentalNameSearch === true,
-      sessions: !!ctx.context.tables.session,
+      sessions: !!context.tables.session,
       organizations: plugins.some((p) => p.id === "organization"),
       waitlist: waitlist === true && plugins.some((p) => p.id === "betterlens-waitlist"),
       plans: !!views?.subscription,
@@ -50,13 +46,7 @@ export function connector({ apiKey, billing = false, waitlist, experimentalNameS
       licenses: !!views?.licenses,
     };
     return { features, views };
-  });
-  const get = {
-    method: "GET" as const,
-    use: [authorize],
-    metadata: { scope: "http" as const, noStore: true },
-  };
-  const directory = { ...get, query: billingPage };
+  }
   function id(value: string) {
     if (!value || value.length > 256) throw new APIError("BAD_REQUEST");
     return value;
@@ -85,77 +75,98 @@ export function connector({ apiKey, billing = false, waitlist, experimentalNameS
     }
   }
 
-  /* Every endpoint shares the same project key. No session or database hooks. */
+  /*
+   * Both transports use this closed list of read operations and the same validators.
+   */
+  async function dispatch(context: AuthContext, action: string, input: unknown) {
+    const { features, views } = capabilities(context);
+    const db = context.adapter;
+    switch (action) {
+      case "features": return { version: 1, ...features };
+      case "overview": return read(() => overview(db, features.sessions));
+      case "users": {
+        const query = filters.parse(input);
+        if ("name" in query && !features.nameSearch) throw new APIError("NOT_FOUND");
+        return read(() => users(db, query, features.sessions));
+      }
+      case "sessions":
+        if (features.sessions) return read(() => sessions(db, pagination.parse(input)));
+        break;
+      case "organizations":
+        if (features.organizations) return read(() => organizations(db, pagination.parse(input)));
+        break;
+      case "waitlist":
+        if (features.waitlist) return read(() => waitlistEntries(db, pagination.parse(input)));
+        break;
+      case "waitlist/overview":
+        if (features.waitlist) return read(() => registrations(db, "waitlist"));
+        break;
+      case "billing":
+        return readBilling(() => billingSnapshot(db, views, userFilter.parse(input).userId));
+      case "billing/subscriptions":
+        return readBilling(() => subscriptions(db, views, billingPage.parse(input)));
+      case "billing/credits":
+        return readBilling(() => balances(db, views, billingPage.parse(input)));
+      case "billing/licenses":
+        return readBilling(() => licenses(db, views, licensePage.parse(input)));
+    }
+    const user = /^users\/([^/]+)$/.exec(action);
+    if (user) return read(() => detail(db, id(decodeURIComponent(user[1]!)), features.sessions));
+    const org = /^organizations\/([^/]+)\/members$/.exec(action);
+    if (org && features.organizations)
+      return read(() => members(db, id(decodeURIComponent(org[1]!)), pagination.parse(input)));
+    throw new APIError("NOT_FOUND");
+  }
+
+  const userFilter = z.strictObject({ userId: z.string().min(1).max(256).optional() });
+  if (transport === "websocket") {
+    return {
+      id: "betterlens-connector",
+      init(context: AuthContext) {
+        void import("./socket.js").then(({ connect }) =>
+          connect(apiKey, (action, params) => dispatch(context, action, params)),
+        ).catch(() => console.warn("[BetterLens] Could not start connector."));
+      },
+    } satisfies BetterAuthPlugin;
+  }
+
+  /* HTTP is explicitly enabled for short-lived runtimes. */
+  const expected = Buffer.from("Bearer " + apiKey);
+  const authorize = createAuthMiddleware(async (ctx) => {
+    ctx.setHeader("Cache-Control", "private, no-store");
+    const actual = Buffer.from(ctx.headers?.get("authorization") ?? "");
+    if (actual.length !== expected.length || !timingSafeEqual(actual, expected))
+      throw new APIError("UNAUTHORIZED");
+  });
+  const get = {
+    method: "GET" as const,
+    use: [authorize],
+    metadata: { scope: "http" as const, noStore: true },
+  };
+  const route = (action: string, query?: z.ZodType) =>
+    createAuthEndpoint(`/betterlens/${action}`, { ...get, query }, async (ctx) =>
+      ctx.json(await dispatch(ctx.context, action, ctx.query ?? {})),
+    );
   return {
     id: "betterlens-connector",
     endpoints: {
-      lensFeatures: createAuthEndpoint("/betterlens/features", get, async (ctx) =>
-        ctx.json({ version: 1, ...ctx.context.features }),
-      ),
-      lensOverview: createAuthEndpoint("/betterlens/overview", get, async (ctx) =>
-        ctx.json(await read(() => overview(ctx.context.adapter, ctx.context.features.sessions))),
-      ),
-      lensUsers: createAuthEndpoint("/betterlens/users", { ...get, query: filters }, async (ctx) => {
-        if ("name" in ctx.query && !ctx.context.features.nameSearch) throw new APIError("NOT_FOUND");
-        return ctx.json(
-          await read(() => users(ctx.context.adapter, ctx.query, ctx.context.features.sessions)),
-        );
-      }),
+      lensFeatures: route("features"),
+      lensOverview: route("overview"),
+      lensUsers: route("users", filters),
       lensUser: createAuthEndpoint("/betterlens/users/:id", get, async (ctx) =>
-        ctx.json(
-          await read(() => detail(ctx.context.adapter, id(ctx.params.id), ctx.context.features.sessions)),
-        ),
+        ctx.json(await dispatch(ctx.context, "users/" + encodeURIComponent(id(ctx.params.id)), {})),
       ),
-      lensSessions: createAuthEndpoint("/betterlens/sessions", { ...get, query: pagination }, async (ctx) => {
-        if (!ctx.context.features.sessions) throw new APIError("NOT_FOUND");
-        return ctx.json(await read(() => sessions(ctx.context.adapter, ctx.query)));
-      }),
-      lensOrganizations: createAuthEndpoint(
-        "/betterlens/organizations",
-        { ...get, query: pagination },
-        async (ctx) => {
-          if (!ctx.context.features.organizations) throw new APIError("NOT_FOUND");
-          return ctx.json(await read(() => organizations(ctx.context.adapter, ctx.query)));
-        },
+      lensSessions: route("sessions", pagination),
+      lensOrganizations: route("organizations", pagination),
+      lensMembers: createAuthEndpoint("/betterlens/organizations/:id/members", { ...get, query: pagination }, async (ctx) =>
+        ctx.json(await dispatch(ctx.context, "organizations/" + encodeURIComponent(id(ctx.params.id)) + "/members", ctx.query)),
       ),
-      lensMembers: createAuthEndpoint(
-        "/betterlens/organizations/:id/members",
-        { ...get, query: pagination },
-        async (ctx) => {
-          if (!ctx.context.features.organizations) throw new APIError("NOT_FOUND");
-          return ctx.json(await read(() => members(ctx.context.adapter, id(ctx.params.id), ctx.query)));
-        },
-      ),
-      lensWaitlist: createAuthEndpoint("/betterlens/waitlist", { ...get, query: pagination }, async (ctx) => {
-        if (!ctx.context.features.waitlist) throw new APIError("NOT_FOUND");
-        return ctx.json(await read(() => waitlistEntries(ctx.context.adapter, ctx.query)));
-      }),
-      lensWaitlistOverview: createAuthEndpoint("/betterlens/waitlist/overview", get, async (ctx) => {
-        if (!ctx.context.features.waitlist) throw new APIError("NOT_FOUND");
-        return ctx.json(await read(() => registrations(ctx.context.adapter, "waitlist")));
-      }),
-      lensBilling: createAuthEndpoint(
-        "/betterlens/billing",
-        { ...get, query: z.strictObject({ userId: z.string().min(1).max(256).optional() }) },
-        async (ctx) =>
-          ctx.json(
-            await readBilling(() =>
-              billingSnapshot(ctx.context.adapter, ctx.context.views, ctx.query.userId),
-            ),
-          ),
-      ),
-      lensSubscriptions: createAuthEndpoint("/betterlens/billing/subscriptions", directory, async (ctx) =>
-        ctx.json(await readBilling(() => subscriptions(ctx.context.adapter, ctx.context.views, ctx.query))),
-      ),
-      lensCredits: createAuthEndpoint("/betterlens/billing/credits", directory, async (ctx) =>
-        ctx.json(await readBilling(() => balances(ctx.context.adapter, ctx.context.views, ctx.query))),
-      ),
-      lensLicenses: createAuthEndpoint(
-        "/betterlens/billing/licenses",
-        { ...get, query: licensePage },
-        async (ctx) =>
-          ctx.json(await readBilling(() => licenses(ctx.context.adapter, ctx.context.views, ctx.query))),
-      ),
+      lensWaitlist: route("waitlist", pagination),
+      lensWaitlistOverview: route("waitlist/overview"),
+      lensBilling: route("billing", userFilter),
+      lensSubscriptions: route("billing/subscriptions", billingPage),
+      lensCredits: route("billing/credits", billingPage),
+      lensLicenses: route("billing/licenses", licensePage),
     },
   } satisfies BetterAuthPlugin;
 }
