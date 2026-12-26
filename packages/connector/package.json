@@ -1,6 +1,6 @@
 {
   "name": "@betterlens/connector",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Read-only Better Auth connector for BetterLens",
   "type": "module",
   "license": "MIT",

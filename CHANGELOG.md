@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0
+
+- **Connector** now shares waitlist emails, signup counts and supported billing views automatically when the corresponding plugins are registered. Before upgrading, set `waitlist: false` or `billing: false` to keep those views private. This applies to both transports.
+
 ## 0.2.0
 
 - **Connector** opens a WebSocket and accepts signed reads by default. For serverless functions or existing HTTP projects, explicitly set `transport: "http"`. See the [setup guide](packages/connector/README.md).

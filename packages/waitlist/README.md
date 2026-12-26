@@ -56,4 +56,4 @@ Each instance also allows four concurrent submissions, including duplicate check
 
 ## Read-only access
 
-To share the directory and counts, add `connector({ apiKey, waitlist: true })` from `@betterlens/connector` alongside `waitlist()`. Leave it out to keep the entries private to your application.
+With `@betterlens/connector` 0.3 or later, registering `waitlist()` automatically shares the directory and signup counts with the dashboard. Use `connector({ apiKey, waitlist: false })` to keep them private.

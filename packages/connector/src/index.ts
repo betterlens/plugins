@@ -17,7 +17,9 @@ import { detail, filters, overview, pagination, registrations, users, waitlistEn
 export interface ConnectorOptions {
   apiKey: string;
   transport?: "websocket" | "http";
+  /** Set to false to hide all billing views, including balances and licenses. */
   billing?: boolean;
+  /** Set to false to hide waitlist emails and counts. */
   waitlist?: boolean;
   /**
    * Enables partial name search. Disabled by default. Searches can scan the entire user
@@ -27,7 +29,7 @@ export interface ConnectorOptions {
   experimentalNameSearch?: boolean;
 }
 
-export function connector({ apiKey, transport = "websocket", billing = false, waitlist, experimentalNameSearch }: ConnectorOptions) {
+export function connector({ apiKey, transport = "websocket", billing = true, waitlist = true, experimentalNameSearch }: ConnectorOptions) {
   if (typeof apiKey !== "string" || !/^[!-~]{32,256}$/.test(apiKey))
     throw new TypeError("Use a dedicated connector key of 32 to 256 printable characters");
   function capabilities(context: AuthContext) {
@@ -40,7 +42,7 @@ export function connector({ apiKey, transport = "websocket", billing = false, wa
       nameSearch: experimentalNameSearch === true,
       sessions: !!context.tables.session,
       organizations: plugins.some((p) => p.id === "organization"),
-      waitlist: waitlist === true && plugins.some((p) => p.id === "betterlens-waitlist"),
+      waitlist: waitlist && plugins.some((p) => p.id === "betterlens-waitlist"),
       plans: !!views?.subscription,
       credits: !!views?.credits,
       licenses: !!views?.licenses,

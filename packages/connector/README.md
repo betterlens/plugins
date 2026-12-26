@@ -2,6 +2,18 @@
 
 Give BetterLens read-only views of a Better Auth project. The connector uses the application's Better Auth adapter. It opens an outbound WebSocket to BetterLens and uses your existing tables. No migration or public URL is required.
 
+## Which views are shared?
+
+Starting in 0.3.0, the connector detects the Better Auth plugins registered in the same instance. Connecting a project shares supported views by default, including waitlist emails and billing data. This applies to WebSocket and HTTP.
+
+To keep a view private, set its option to `false` before deploying. For example, to share waitlist signups but hide billing:
+
+```ts
+connector({ apiKey: process.env.BETTERLENS_CONNECTOR_KEY!, billing: false })
+```
+
+You can also set `waitlist: false`. These settings affect dashboard reads only. Signup and billing operations continue to work in your app.
+
 ## Install
 
 In your Better Auth app, run
@@ -61,7 +73,7 @@ When sessions live only in secondary storage, features reports `sessions: false`
 
 ### Waitlist
 
-Register `waitlist()` from `@betterlens/waitlist` and set `connector({ apiKey, waitlist: true })` to share waitlist entries with the holder of the project key. Otherwise the feature is false and both waitlist views return 404 for authorized requests. Waitlist registrations are counted separately from users.
+The connector detects `waitlist()` from `@betterlens/waitlist`. With `waitlist: false` or no plugin, both waitlist reads return 404. Waitlist registrations are counted separately from users.
 
 ### Experimental name search
 
@@ -86,7 +98,7 @@ The connector advertises `nameSearch: true` in `/betterlens/features`. In **User
 
 ### Billing
 
-Use `connector({ apiKey, billing: true })` with the matching billing plugin to opt in. Reads never refresh a provider, initialize a wallet, settle a charge, sign a certificate or release a hold. A stored hold can remain visible until the next billing operation. An unused wallet has no recorded balance. Available credits already exclude reservations and may be negative.
+The connector reads the views provided by `@betterlens/billing` for the configured catalog. Set `billing: false` to disable them. Reads never refresh a provider, initialize a wallet, settle a charge, sign a certificate or release a hold. A stored hold can remain visible until the next billing operation. An unused wallet has no recorded balance. Available credits already exclude reservations and may be negative.
 
 Subscription and credit directories return `items` for up to 25 accounts ordered by user ID. Start without parameters. Pass the returned `next` as `?after=...` or `previous` as `?before=...`. Each page uses one range read and at most one lookup for all names and emails. There is no total count or offset. Disabled directories return 404.
 

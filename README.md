@@ -22,7 +22,7 @@ Keep connector keys and payment credentials on the server. Review the [security 
 
 ## Waitlist
 
-Install `@betterlens/waitlist`, add `waitlist()` to your Better Auth plugins and run the usual migrations. The [waitlist guide](packages/waitlist/README.md) covers the signup form and limits. To share registrations with BetterLens, opt in with `connector({ apiKey, waitlist: true })`.
+Install `@betterlens/waitlist`, add `waitlist()` to your Better Auth plugins and run the usual migrations. The [waitlist guide](packages/waitlist/README.md) covers the signup form and limits. Connector 0.3 detects the plugin automatically. Set `waitlist: false` in the connector to keep emails and counts private.
 
 ## Billing and connector
 
@@ -50,7 +50,7 @@ export const payments = billing({
 export const auth = betterAuth({
   database,
   plugins: [
-    connector({ apiKey: process.env.BETTERLENS_CONNECTOR_KEY!, billing: true }),
+    connector({ apiKey: process.env.BETTERLENS_CONNECTOR_KEY! }),
     payments,
   ],
 });
@@ -58,7 +58,7 @@ export const auth = betterAuth({
 
 Run [database migrations](packages/billing/docs/providers.md#database) and configure the [Stripe webhook](packages/billing/docs/providers.md#stripe-webhook). After [checkout](packages/billing/docs/licenses.md#buy-and-manage), use `await payments.licenses.list(session.user.id)` on the server with a verified Better Auth session. The response includes activation codes and belongs only to that customer.
 
-Billing runs inside your application and needs no BetterLens account. It leaves Better Auth profiles and sessions unchanged. The connector shares [read-only billing views](packages/connector/README.md#billing) only when you enable `billing: true`.
+Billing runs inside your application and needs no BetterLens account. It leaves Better Auth profiles and sessions unchanged. The connector shares [read-only billing views](packages/connector/README.md#billing) automatically from version 0.3. Set `billing: false` to hide them.
 
 ## Development
 
