@@ -4,7 +4,7 @@ Give BetterLens read-only views of a Better Auth project. The connector uses the
 
 ## Which views are shared?
 
-Starting in 0.3.0, the connector detects the Better Auth plugins registered in the same instance. Connecting a project shares supported views by default, including waitlist emails and billing data. This applies to WebSocket and HTTP.
+The connector detects the Better Auth plugins registered in the same instance. Connecting a project shares supported views by default, including waitlist emails and billing data. This applies to WebSocket and HTTP.
 
 To keep a view private, set its option to `false` before deploying. For example, to share waitlist signups but hide billing:
 
@@ -12,7 +12,7 @@ To keep a view private, set its option to `false` before deploying. For example,
 connector({ apiKey: process.env.BETTERLENS_CONNECTOR_KEY!, billing: false })
 ```
 
-You can also set `waitlist: false`. These settings affect dashboard reads only. Signup and billing operations continue to work in your app.
+You can also set `waitlist: false`. Use boolean values such as `false`. String values such as `"false"` are invalid. The connector rejects unknown options and invalid values at startup. These settings affect dashboard reads only. Signup and billing operations continue to work in your app.
 
 ## Install
 
@@ -114,6 +114,6 @@ The directory fetches up to 26 rows to detect the next page and looks up the own
 
 ### Database load
 
-Each connector instance allows four concurrent dashboard reads. The billing endpoints also share a limit of 15 requests per rolling second per instance. Excess requests receive HTTP 429 before a connector query. An overview uses at most five adapter reads, a user page or profile three, and a billing profile four. The connector reads only the displayed records and uses database counts for overview totals. BetterLens caches successful overview and billing totals for one minute per connection. User details stay uncached.
+Each connector instance allows four concurrent dashboard reads. The billing endpoints also share a limit of 15 requests per rolling second per instance. Excess requests receive HTTP 429 before a connector query. An overview uses at most five adapter reads, a user page or profile three, and a billing profile four. The connector reads only the displayed records and uses database counts for overview totals. BetterLens caches the project overview for up to one minute. Waitlist and billing totals are read directly from the connector, as are user details.
 
 Exact counts and deep offset pagination can still be expensive. On large installations inspect query plans for the actual data distribution. Check indexes on `user(createdAt)`, `session(createdAt)`, `account(userId)` and `session(userId)` first. For large organizations check `member(organizationId, createdAt)`. For selective session expiry counts, evaluate `session(expiresAt)`. The billing plugin declares indexes on `billingAccounts(plan, userId)` and `billingAccounts(planExpiresAt)` when subscriptions are enabled. With multiple plans, SQLite may walk the user ID index to find enough active accounts. The application owns migrations. The connector never runs DDL.

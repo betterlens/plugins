@@ -14,24 +14,27 @@ import {
 import { members, organizations, sessions } from "./activity.js";
 import { detail, filters, overview, pagination, registrations, users, waitlistEntries } from "./queries.js";
 
-export interface ConnectorOptions {
-  apiKey: string;
-  transport?: "websocket" | "http";
-  /** Set to false to hide all billing views, including balances and licenses. */
-  billing?: boolean;
-  /** Set to false to hide waitlist emails and counts. */
-  waitlist?: boolean;
-  /**
-   * Enables partial name search. Disabled by default. Searches can scan the entire user
-   * table and slow the database. Configure an appropriate index before enabling this.
-   * The connector neither checks indexes nor sets a SQL timeout.
-   */
-  experimentalNameSearch?: boolean;
-}
+const userFilter = z.strictObject({ userId: z.string().min(1).max(256).optional() });
+const options = z.strictObject({
+  apiKey: z.string().regex(/^[!-~]{32,256}$/),
+  transport: z.enum(["websocket", "http"]).default("websocket"),
+  billing: z.boolean().default(true),
+  waitlist: z.boolean().default(true),
+  // Partial search can scan the entire user table without an appropriate index.
+  experimentalNameSearch: z.boolean().default(false),
+});
 
-export function connector({ apiKey, transport = "websocket", billing = true, waitlist = true, experimentalNameSearch }: ConnectorOptions) {
-  if (typeof apiKey !== "string" || !/^[!-~]{32,256}$/.test(apiKey))
-    throw new TypeError("Use a dedicated connector key of 32 to 256 printable characters");
+export type ConnectorOptions = z.input<typeof options>;
+
+export function connector(config: ConnectorOptions) {
+  const parsed = options.safeParse(config);
+  if (!parsed.success) {
+    // Never log a supplied key or an unknown option's value.
+    const field = parsed.error.issues[0]?.path[0];
+    throw new TypeError(typeof field === "string" ? `Invalid BetterLens option: ${field}` : "Unknown BetterLens connector option");
+  }
+  const { apiKey, transport, billing, waitlist, experimentalNameSearch } = parsed.data;
+
   function capabilities(context: AuthContext) {
     const plugins = context.options.plugins ?? [];
     const plugin: (BetterAuthPlugin & { billingViews?: BillingViews }) | undefined = billing
@@ -39,7 +42,7 @@ export function connector({ apiKey, transport = "websocket", billing = true, wai
       : undefined;
     const views = plugin?.billingViews;
     const features = {
-      nameSearch: experimentalNameSearch === true,
+      nameSearch: experimentalNameSearch,
       sessions: !!context.tables.session,
       organizations: plugins.some((p) => p.id === "organization"),
       waitlist: waitlist && plugins.some((p) => p.id === "betterlens-waitlist"),
@@ -54,8 +57,10 @@ export function connector({ apiKey, transport = "websocket", billing = true, wai
     return value;
   }
 
-  // A project key can be used outside the dashboard. Share a small rate budget
-  // across billing reads, after authentication and before the first database call.
+  /*
+   * Keep authenticated reads bounded per connector instance.
+   * Billing reads also share a rolling one-second budget.
+   */
   const billingReads: number[] = [];
   function readBilling<T>(run: () => Promise<T>) {
     const now = Date.now();
@@ -65,7 +70,6 @@ export function connector({ apiKey, transport = "websocket", billing = true, wai
     return read(run);
   }
 
-  // Bound concurrent dashboard reads per plugin instance, without queueing work.
   let inFlight = 0;
   async function read<T>(run: () => Promise<T>) {
     if (inFlight >= 4) throw new APIError("TOO_MANY_REQUESTS");
@@ -120,7 +124,6 @@ export function connector({ apiKey, transport = "websocket", billing = true, wai
     throw new APIError("NOT_FOUND");
   }
 
-  const userFilter = z.strictObject({ userId: z.string().min(1).max(256).optional() });
   if (transport === "websocket") {
     return {
       id: "betterlens-connector",

@@ -9,6 +9,16 @@ const key = "test-only-connector-key-exclusive-1234";
 const headers = { authorization: "Bearer " + key };
 const base = "/betterlens/";
 
+test("invalid options never open HTTP routes or enable hidden views", () => {
+  const invalid: Record<string, unknown>[] = [
+    { transport: "ws" }, { transport: null }, { waitlist: "false" }, { billing: 0 },
+    { experimentalNameSearch: "true" }, { waitList: false },
+  ];
+  for (const option of invalid) {
+    expect(() => connector({ apiKey: key, ...option })).toThrow(TypeError);
+  }
+});
+
 test("only the dedicated key grants read access, even to a signed-in user", async () => {
   expect(() => connector({ transport: "http", apiKey: "short" })).toThrow();
   const plugin = connector({ transport: "http", apiKey: key });
@@ -277,16 +287,23 @@ for (const storeSessionInDatabase of [false, true]) {
 }
 
 test("billing can be disabled and reads never create a wallet or release an expired hold", async () => {
-  for (const enabled of [false, undefined]) {
+  for (const enabled of [false, true]) {
     const bill = billing({ credits: { initialCredits: 10, reservationTimeoutSeconds: 1 } });
-    const { user, request, adapter } = await setup([connector({ transport: "http", apiKey: key, billing: enabled }), bill]);
+    const lens = connector({ transport: "http", apiKey: key, billing: enabled ? undefined : false });
+    const { user, request, adapter } = await setup([lens, bill, waitlist()]);
     const { id } = await user();
     const read = () => request(base + "billing?userId=" + id, undefined, headers);
     const features = await (await request(base + "features", undefined, headers)).json();
-    expect(features.credits).toBe(enabled !== false);
-    expect((await read()).status).toBe(enabled === false ? 404 : 200);
+    expect(features.credits).toBe(enabled);
+    expect(features.waitlist).toBe(true);
+    expect((await read()).status).toBe(enabled ? 200 : 404);
     expect(await adapter.count({ model: "billingWallets" })).toBe(0);
-    if (enabled === false) continue;
+    if (!enabled) {
+      for (const path of ["billing", "billing/credits", "billing/subscriptions", "billing/licenses"]) {
+        expect((await request(base + path, undefined, headers)).status).toBe(404);
+      }
+      continue;
+    }
     await bill.credits.reserve(id, Bun.randomUUIDv7(), 5);
     expect(await (await request(base + "billing", undefined, headers)).json()).toEqual({
       activeSubscriptions: null,
