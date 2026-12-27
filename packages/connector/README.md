@@ -12,7 +12,7 @@ To keep a view private, set its option to `false` before deploying. For example,
 connector({ apiKey: process.env.BETTERLENS_CONNECTOR_KEY!, billing: false })
 ```
 
-You can also set `waitlist: false`. Use boolean values such as `false`. String values such as `"false"` are invalid. The connector rejects unknown options and invalid values at startup. These settings affect dashboard reads only. Signup and billing operations continue to work in your app.
+Set `waitlist: false` to hide waitlist data. Both options affect dashboard reads only. Signup and billing operations continue to work in your app. Unknown options and invalid values such as the string `"false"` stop the connector at startup.
 
 ## Install
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- **Connector** rejects unknown options, invalid transports and non-boolean view settings at startup. Only an explicit `transport: "http"` registers HTTP routes. The WebSocket verifier reuses its validation schema across reads.
+
 ## 0.3.0
 
 - **Connector** now shares waitlist emails, signup counts and supported billing views automatically when the corresponding plugins are registered. Before upgrading, set `waitlist: false` or `billing: false` to keep those views private. This applies to both transports.

@@ -7,6 +7,10 @@ const endpoint = "wss://ws.betterlens.dev/connection/websocket";
 const publicKey = createPublicKey({ format: "jwk", key: {
   kty: "OKP", crv: "Ed25519", x: Buffer.from("YSyUG0UxpR7Bg+5eRikzjBM8JdtyEOrvgcmUTmGjYj4=", "base64").toString("base64url"),
 } });
+const envelope = z.strictObject({
+  message: z.string().max(16384),
+  signature: z.string().length(88),
+});
 const instruction = z.strictObject({
   id: z.string().uuid(),
   client: z.string().uuid(),
@@ -22,11 +26,9 @@ type Reader = (action: string, params: unknown) => Promise<unknown>;
 export function verifier(project: string, key = publicKey) {
   const seen = new Map<string, number>();
   return (data: unknown, client: string) => {
-    const { message, signature } = z.strictObject({
-      message: z.string().max(16384), signature: z.string().length(88),
-    }).parse(data);
-    if (Buffer.byteLength(message) > 16384 ||
-        !verify(null, Buffer.from(message), key, Buffer.from(signature, "base64"))) return;
+    const { message, signature } = envelope.parse(data);
+    const bytes = Buffer.from(message);
+    if (bytes.length > 16384 || !verify(null, bytes, key, Buffer.from(signature, "base64"))) return;
     const cmd = instruction.parse(JSON.parse(message));
     const now = Date.now();
     if (cmd.project !== project || cmd.client !== client || cmd.expires < now || cmd.expires > now + 15000) return;
