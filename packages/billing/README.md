@@ -51,7 +51,8 @@ export const payments = billing({
     stripe: {
       client: new Stripe(Bun.env.STRIPE_SECRET_KEY!),
       webhookSecret: Bun.env.STRIPE_WEBHOOK_SECRET!,
-      live: false,
+      livemode: false,
+      allowPromotionCodes: false, // Opt in for account subscriptions only.
       returnUrl: "http://localhost:3000/account",
     },
     revenuecat: {

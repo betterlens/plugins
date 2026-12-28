@@ -9,14 +9,14 @@ import { syncLicense } from "./licenses.js";
 import { customerFor, stripeId } from "./subscription.js";
 
 export function webSession<P extends string>(options: StripeOptions<P>): BillingProvider["webSession"] {
-  const { client, live } = options;
+  const { client, livemode } = options;
   return async (account, resumePrice) => {
     const sessionId = account.stripeCheckoutSessionId!;
     const license = account.checkoutPlatform === "license";
     const session = await client.checkout.sessions.retrieve(sessionId, {
       expand: ["line_items"],
     });
-    if (session.livemode !== live || session.mode !== "subscription" || session.id !== sessionId)
+    if (session.livemode !== livemode || session.mode !== "subscription" || session.id !== sessionId)
       throw new Error("Unexpected Stripe Checkout session");
     if (session.status === "expired") return "closed";
     if (session.status === "complete") {
@@ -51,7 +51,8 @@ export function checkout<C extends Settings>({
   client,
   catalog,
   checkout,
-  live,
+  livemode,
+  allowPromotionCodes = false,
   returnUrl,
 }: StripeOptions<Plan<C>>) {
   const offer = <K extends keyof Settings>() =>
@@ -69,7 +70,7 @@ export function checkout<C extends Settings>({
       { email: user.email, metadata: { userId: user.id } },
       { idempotencyKey: "betterlens-customer:" + user.id },
     );
-    if (customer.livemode !== live) throw new Error("Unexpected Stripe environment");
+    if (customer.livemode !== livemode) throw new Error("Unexpected Stripe environment");
     const linkedNow = await db.updateMany({
       model: "billingAccounts",
       where: [...accountKey(user.id), { field: "stripeCustomerId", value: null }],
@@ -106,13 +107,17 @@ export function checkout<C extends Settings>({
             {
               customer,
               mode: kind === "pack" ? "payment" : "subscription",
+              ...(kind === "subscription" && allowPromotionCodes && {
+                allow_promotion_codes: true,
+                payment_method_collection: "if_required" as const,
+              }),
               line_items: [{ price: offer.price, quantity: "pack" in input ? (input.quantity ?? 1) : 1 }],
               success_url: returnUrl,
               cancel_url: attempt ? cancel.href : returnUrl,
             },
             attempt ? { idempotencyKey: "betterlens-checkout:" + attempt.id } : undefined,
           );
-          if (!session.url || session.livemode !== live) throw new Error("Invalid Stripe Checkout session");
+          if (!session.url || session.livemode !== livemode) throw new Error("Invalid Stripe Checkout session");
           if (attempt && (await checkout.link(user.id, attempt.id, session.id, kind === "license")) !== 1) {
             await client.checkout.sessions.expire(session.id);
             throw new APIError("CONFLICT");
@@ -133,7 +138,7 @@ export function checkout<C extends Settings>({
         const customer = await customerFor(ctx.context.adapter, ctx.context.session.user.id);
         if (!customer) throw new APIError("NOT_FOUND", { message: "No Stripe customer" });
         const session = await client.billingPortal.sessions.create({ customer, return_url: returnUrl });
-        if (session.livemode !== live) throw new Error("Unexpected Stripe environment");
+        if (session.livemode !== livemode) throw new Error("Unexpected Stripe environment");
         return ctx.json({ url: session.url });
       },
     ),

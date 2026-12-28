@@ -4,7 +4,7 @@ import Stripe from "stripe";
 import { billing as createBilling } from "../src/index.js";
 import { clock, database, postgres, setup, token } from "../../../tests/helpers.js";
 
-async function fixture() {
+async function fixture(allowPromotionCodes?: boolean) {
   const db = await database();
   const time = clock();
   const config = {
@@ -89,7 +89,8 @@ async function fixture() {
   const web = {
     client,
     returnUrl: "https://example.org/billing",
-    live: false,
+    livemode: false,
+    allowPromotionCodes,
     webhookSecret: secret,
   };
   const period = {
@@ -216,10 +217,44 @@ async function fixture() {
     row,
     sendRC,
     sendStripe,
+    sub,
     invoice,
     client,
   };
 }
+
+test("promotion codes are opt-in and only apply to account subscriptions", async () => {
+  for (const enabled of [undefined, true]) {
+    const f = await fixture(enabled);
+    const create = spyOn(f.client.checkout.sessions, "create");
+    expect((await f.startWeb()).status).toBe(200);
+    const params = create.mock.calls[0]![0]!;
+    expect(params.allow_promotion_codes).toBe(enabled);
+    expect(params.payment_method_collection).toBe(enabled ? "if_required" : undefined);
+    expect((await f.request("/stripe/checkout", { pack: "coins" }, f.headers)).status).toBe(200);
+    const pack = create.mock.calls[1]![0]!;
+    expect(pack.allow_promotion_codes).toBeUndefined();
+    expect(pack.payment_method_collection).toBeUndefined();
+  }
+});
+
+test("a fully discounted subscription grants and renews access without funding credits", async () => {
+  const f = await fixture(true);
+  f.state.stripe = true;
+  const session = {
+    mode: "subscription", customer: f.sub.customer, subscription: f.sub.id,
+    amount_total: 0, payment_intent: null, payment_status: "no_payment_required",
+  };
+  expect((await f.sendStripe("checkout.session.completed", session)).status).toBe(200);
+  expect((await f.readPlan()).plan).toBe("premium");
+  expect((await f.sendStripe("invoice.paid", { status: "paid", amount_paid: 0 })).status).toBe(200);
+  const item = f.sub.items.data[0]!;
+  item.current_period_start = item.current_period_end;
+  item.current_period_end += 3600;
+  expect((await f.sendStripe("customer.subscription.updated")).status).toBe(200);
+  expect((await f.readPlan()).planExpiresAt).toEqual(new Date(item.current_period_end * 1000));
+  expect((await f.wallet.balance(f.id)).available).toBe(0);
+});
 
 test("one checkout wins across web and mobile, including two devices on the same store", async () => {
   for (const other of ["web", "ios", "android"]) {

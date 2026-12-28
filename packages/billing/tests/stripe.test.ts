@@ -30,7 +30,7 @@ async function fixture(paidPrice: 10 | 15 = 15) {
       stripe: {
         client: stripeClient,
         webhookSecret: secret,
-        live: false,
+        livemode: false,
         returnUrl,
       },
     },
@@ -689,7 +689,7 @@ test("Stripe subscriptions without a wallet refresh access and retry failed prov
   const webhookSecret = "whsec_local_test_only";
   const billing = createBilling({
     catalog: config,
-    providers: { stripe: { client, webhookSecret, live: false, returnUrl } },
+    providers: { stripe: { client, webhookSecret, livemode: false, returnUrl } },
   });
   const { user, request, adapter } = await setup([billing]);
   const { id } = await user();
@@ -742,7 +742,7 @@ test("a Stripe pack-only catalog can check out repeatedly without plan fields or
   });
   const payments = createBilling({
     catalog: { packs: { coins: { stripe: { product: "prod_top_up", price: "top_up" }, credits: 10 } } },
-    providers: { stripe: { client, webhookSecret: "whsec_test", returnUrl, live: false } },
+    providers: { stripe: { client, webhookSecret: "whsec_test", returnUrl, livemode: false } },
   });
   const { request } = await setup([payments]);
   const signup = await request("/sign-up/email", {

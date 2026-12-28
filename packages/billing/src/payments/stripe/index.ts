@@ -18,11 +18,12 @@ function isStripe(client: StripeConfig["client"]): client is Stripe {
 }
 
 export function stripe<C extends Settings>(config: StripeConfig, services: Services<Plan<C>>) {
-  const { client, webhookSecret, returnUrl, live } = config;
+  const { client, webhookSecret, returnUrl, livemode } = config;
   if (
     !isStripe(client) ||
     !webhookSecret ||
-    typeof live !== "boolean" ||
+    typeof livemode !== "boolean" ||
+    (config.allowPromotionCodes !== undefined && typeof config.allowPromotionCodes !== "boolean") ||
     !/^https?:$/.test(new URL(returnUrl).protocol)
   )
     throw new Error("Invalid Stripe settings");

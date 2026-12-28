@@ -14,7 +14,7 @@ The [subscription catalog](../examples/subscriptions.toml) uses both providers. 
 
 ## Stripe
 
-Install `stripe@23` and create `stripe.ts` on the server. Use test credentials with `live: false`. For production, switch to live credentials, the live endpoint's signing secret, `live: true` and your deployed return URL.
+Install `stripe@23` and create `stripe.ts` on the server. Use test credentials with `livemode: false`. For production, switch to live credentials, the live endpoint's signing secret, `livemode: true` and your deployed return URL.
 
 ~~~ts
 import Stripe from "stripe";
@@ -22,10 +22,14 @@ import Stripe from "stripe";
 export const stripe = {
   client: new Stripe(Bun.env.STRIPE_SECRET_KEY!),
   webhookSecret: Bun.env.STRIPE_WEBHOOK_SECRET!,
-  live: false,
+  livemode: false,
   returnUrl: "http://localhost:3000/account",
 };
 ~~~
+
+To accept [Stripe promotion codes](https://docs.stripe.com/billing/subscriptions/coupons), set `allowPromotionCodes: true` in the Stripe config above. The default is `false`. This applies only to account subscriptions. Packs and device licenses require a payment.
+
+When a discount brings the total to zero, Checkout skips card collection. An active subscription grants access, but a fully discounted invoice adds no credits. For ongoing free access, choose a coupon with duration `forever`. If a discount expires, the customer may need to add a payment method before renewal.
 
 Assign one unique product and one current price to each offer. Use recurring prices for account plans and device licenses. Plans with credit allowances require monthly prices. Use one-time prices for packs. Configure the hosted customer portal if customers manage subscriptions on the web.
 

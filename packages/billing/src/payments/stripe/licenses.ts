@@ -36,12 +36,12 @@ export async function syncLicense<P extends string>(
   customer: string | undefined,
   id: string | undefined,
 ) {
-  const { licenses, client, catalog, live } = options;
+  const { licenses, client, catalog, livemode } = options;
   if (!licenses || !id) return false;
   const owner = await userFor(options.database(), customer);
   return licenses.sync(owner.userId, id, async () => {
     const sub = await client.subscriptions.retrieve(id, { expand: ["latest_invoice"] });
-    if (sub.id !== id || sub.livemode !== live || stripeId(sub.customer) !== owner.customer)
+    if (sub.id !== id || sub.livemode !== livemode || stripeId(sub.customer) !== owner.customer)
       throw new Error("Unexpected license subscription");
     const offer = licenseOffer(sub, catalog);
     if (!offer) return null;
@@ -55,7 +55,7 @@ export async function syncLicense<P extends string>(
         typeof invoice === "string" ||
         stripeId(invoice.customer) !== owner.customer ||
         stripeId(invoice.parent?.subscription_details?.subscription) !== id ||
-        invoice.livemode !== live
+        invoice.livemode !== livemode
       )
         throw new Error("Unexpected Stripe license invoice");
       const coversPeriod = invoice.lines.data.some((line) => {

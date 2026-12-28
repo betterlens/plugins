@@ -63,7 +63,10 @@ async function fixture(mixed = false, limits = false) {
   });
   const licenses = { pro: { stripe: { product: "prod_desktop", price: "price_desktop" } } };
   const providers = {
-    stripe: { client, live: false, returnUrl: "https://example.test/license", webhookSecret: secret },
+    stripe: {
+      client, livemode: false, allowPromotionCodes: true,
+      returnUrl: "https://example.test/license", webhookSecret: secret,
+    },
   };
   const payments = billing({
     catalog: {
@@ -100,6 +103,10 @@ async function fixture(mixed = false, limits = false) {
   Object.assign(client.checkout.sessions, {
     create: async (args: Stripe.Checkout.SessionCreateParams, opts: Stripe.RequestOptions) => {
       expect(args.mode).toBe("subscription");
+      if (args.line_items![0]!.price === "price_desktop") {
+        expect(args.allow_promotion_codes).toBeUndefined();
+        expect(args.payment_method_collection).toBeUndefined();
+      }
       expect(args.customer).toBe(customer);
       expect(args.line_items![0]!.quantity).toBe(1);
       expect(opts.idempotencyKey).toBeTruthy();

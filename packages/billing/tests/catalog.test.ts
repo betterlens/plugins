@@ -56,7 +56,7 @@ test("strict catalog rejects missing fields, incompatible providers, old keys an
 });
 
 test("Stripe verification checks product ownership, active prices, mode and billing frequency", async () => {
-  const settings = { billing: stripe, stripe: { secret_key: "test-only", live: false } };
+  const settings = { billing: stripe, stripe: { secret_key: "test-only", livemode: false } };
   const verify = (override = {}) =>
     verifyCatalog(settings, async (url, init) => {
       expect(url.startsWith("https://api.stripe.com/v1/prices/")).toBe(true);
@@ -186,7 +186,7 @@ test("mobile packs alone verify both stores without an entitlement or subscripti
 test("license verification rejects one-time prices", async () => {
   await expect(
     verifyCatalog(
-      { billing: { licenses: stripe.licenses }, stripe: { secret_key: "test", live: false } },
+      { billing: { licenses: stripe.licenses }, stripe: { secret_key: "test", livemode: false } },
       async () =>
         Response.json({
           id: "license",

@@ -18,7 +18,7 @@ function reader(key: string, request: Get) {
 }
 
 async function stripe(c: Catalog, config: unknown, request: Get) {
-  const { secret_key, live } = z.object({ secret_key: z.string().min(1), live: z.boolean() }).parse(config);
+  const { secret_key, livemode } = z.object({ secret_key: z.string().min(1), livemode: z.boolean() }).parse(config);
   const get = reader(secret_key, request);
   const price = z.object({
     id: z.string(),
@@ -30,7 +30,7 @@ async function stripe(c: Catalog, config: unknown, request: Get) {
   });
   for (const { price: id, product, kind, name } of c.stripe.entries) {
     const p = price.parse(await get("https://api.stripe.com/v1/prices/" + encodeURIComponent(id)));
-    if (p.id !== id || !p.active || p.livemode !== live)
+    if (p.id !== id || !p.active || p.livemode !== livemode)
       throw new Error("Invalid Stripe price or mode: " + id);
     if (p.product !== product) throw new Error("Stripe price " + id + " does not belong to " + product);
     if (
@@ -130,7 +130,7 @@ if (import.meta.main) {
     const env = process.env;
     const stripe = env.STRIPE_SECRET_KEY && {
       secret_key: env.STRIPE_SECRET_KEY,
-      live: z.enum(["test", "live"]).parse(env.BILLING_MODE) === "live",
+      livemode: z.enum(["test", "live"]).parse(env.BILLING_MODE) === "live",
     };
     const revenuecat = env.REVENUECAT_PROJECT_ID && {
       project_id: env.REVENUECAT_PROJECT_ID,

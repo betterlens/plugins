@@ -439,7 +439,7 @@ const stripe = {
     },
   },
   webhookSecret: "local",
-  live: false,
+  livemode: false,
   returnUrl: "https://example.org",
 };
 

@@ -34,7 +34,7 @@ async function fixture(teams: boolean) {
           },
         },
         webhookSecret: "local",
-        live: false,
+        livemode: false,
         returnUrl: "https://example.org",
       },
     },

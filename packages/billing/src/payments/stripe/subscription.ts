@@ -42,14 +42,14 @@ export async function userFor(db: DBAdapter, customer?: string) {
 
 // Read the customer's current subscriptions. A notification can concern a previous subscription.
 export async function subscription<P extends string>(
-  { client, catalog, now, live }: StripeOptions<P>,
+  { client, catalog, now, livemode }: StripeOptions<P>,
   customer: string,
   currentId: string | null,
 ): Promise<PlanSnapshot<P> | null> {
   const page = await client.subscriptions.list({ customer, limit: 100 });
   if (page.has_more) throw new Error("Too many Stripe subscriptions");
   const candidates = page.data.filter((s) => s.status !== "canceled" && s.status !== "incomplete_expired");
-  if (candidates.some((s) => s.livemode !== live || stripeId(s.customer) !== customer))
+  if (candidates.some((s) => s.livemode !== livemode || stripeId(s.customer) !== customer))
     throw new Error("Unexpected Stripe subscription");
   const open = candidates.filter((s) => !licenseOffer(s, catalog));
   if (!open.length) return null;

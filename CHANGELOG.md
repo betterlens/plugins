@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0
+
+- **Billing 0.2.0** renames the required Stripe setting `live` to `livemode`. Set `providers.stripe.allowPromotionCodes` to `true` to enable codes for account subscriptions and skip card collection when the total is zero. Codes are off by default.
+
 ## 0.3.1
 
 - **Connector** rejects unknown options, invalid transports and non-boolean view settings at startup. Only an explicit `transport: "http"` registers HTTP routes. The WebSocket verifier reuses its validation schema across reads.

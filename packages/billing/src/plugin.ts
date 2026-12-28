@@ -26,7 +26,8 @@ export interface Services<P extends string> {
 export interface StripeConfig {
   client: { customers: object; checkout: object; subscriptions: object; webhooks: object };
   webhookSecret: string;
-  live: boolean;
+  livemode: boolean;
+  allowPromotionCodes?: boolean;
   returnUrl: string;
 }
 

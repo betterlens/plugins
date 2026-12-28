@@ -165,7 +165,7 @@ try {
     import catalog from "./billing.toml";
     import {InferServerPlugin} from "better-auth/client/plugins";
     import {createAuthClient} from "better-auth/client";
-    const stripe={client:new Stripe("sk_test_mock"),live:false,webhookSecret:"whsec_test",returnUrl:"https://example.org"};
+    const stripe={client:new Stripe("sk_test_mock"),livemode:false,webhookSecret:"whsec_test",returnUrl:"https://example.org"};
     import {generateKeyPairSync} from "node:crypto";
     const privateKey=generateKeyPairSync("ed25519").privateKey.export({format:"pem",type:"pkcs8"}).toString();
     const licensing=billing({catalog,providers:{stripe},licenses:{privateKey,product:"desktop"}});

@@ -93,7 +93,7 @@ export function webhook<P extends string>(options: StripeOptions<P>) {
       } catch {
         throw new APIError("BAD_REQUEST", { message: "Invalid Stripe webhook" });
       }
-      if (event.livemode !== options.live) return ctx.json({ ignored: true });
+      if (event.livemode !== options.livemode) return ctx.json({ ignored: true });
       try {
         await handle(ctx.context.adapter, options, event);
       } catch (error) {
