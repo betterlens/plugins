@@ -1,15 +1,9 @@
-import { generateKeyPairSync } from "node:crypto";
-import { expect, test, setSystemTime, onTestFinished, spyOn } from "bun:test";
+import { expect, test } from "bun:test";
 import Stripe from "stripe";
-import { billing, verifyLicense } from "../src/index.js";
+import { billing } from "../src/index.js";
 import { setup } from "../../../tests/helpers.js";
 
-const { privateKey, publicKey } = generateKeyPairSync("ed25519", {
-  publicKeyEncoding: { type: "spki", format: "pem" },
-  privateKeyEncoding: { type: "pkcs8", format: "pem" },
-});
-const product = "desktop-app";
-const fingerprint = "a".repeat(64);
+const laptop = "a".repeat(64);
 const other = "b".repeat(64);
 const secret = "whsec_local_test";
 const customer = "cus_one";
@@ -54,14 +48,20 @@ function subscription(id: string, type = "desktop", interval = "year") {
 }
 
 /* Exercise signed webhook requests through Better Auth. Only provider calls are simulated. */
-async function fixture(mixed = false, limits = false) {
+async function fixture(mixed = false) {
   const client = new Stripe("sk_test_mock", {
     host: "127.0.0.1",
     port: 1,
     protocol: "http",
     maxNetworkRetries: 0,
   });
-  const licenses = { pro: { stripe: { product: "prod_desktop", price: "price_desktop" } } };
+  const licenses = {
+    pro: {
+      maxDevices: 2,
+      maxReplacementsPerMonth: 2,
+      stripe: { product: "prod_desktop", price: "price_desktop" },
+    },
+  };
   const providers = {
     stripe: {
       client, livemode: false, allowPromotionCodes: true,
@@ -81,9 +81,8 @@ async function fixture(mixed = false, limits = false) {
       }),
     },
     providers,
-    licenses: { product, privateKey },
   });
-  const { request, user, adapter } = await setup([payments], undefined, { rateLimit: { enabled: limits } });
+  const { request, user, adapter } = await setup([payments], undefined, { rateLimit: { enabled: false } });
   const signup = await request("/sign-up/email", {
     name: "Test",
     email: "one@example.org",
@@ -187,12 +186,12 @@ async function fixture(mixed = false, limits = false) {
       customer,
     });
   const list = async () => (await payments.licenses.list(id)).items;
-  const activate = (code: string, fp = fingerprint) =>
-    request(
-      "/licenses/activate",
-      { code, fingerprint: fp, deviceName: "Laptop" },
-      { "x-forwarded-for": "192.0.2.21" },
-    );
+  const register = (licenseId: string, deviceId = laptop) =>
+    request("/licenses/register-device", { licenseId, deviceId, deviceName: "Laptop" }, headers);
+  const check = (licenseId: string, deviceId = laptop) =>
+    request("/licenses/check", { licenseId, deviceId }, headers);
+  const replace = (licenseId: string, replaceId: string, deviceId: string) =>
+    request("/licenses/replace-device", { licenseId, replaceId, deviceId, deviceName: "Mac" }, headers);
   return {
     payments,
     id,
@@ -212,11 +211,13 @@ async function fixture(mixed = false, limits = false) {
     client,
     completed,
     list,
-    activate,
+    register,
+    check,
+    replace,
   };
 }
 
-test("checkout and codes belong to the signed-in customer, without an account plan or wallet", async () => {
+test("checkout and licenses belong to the signed-in customer, without an account plan or wallet", async () => {
   const f = await fixture();
   expect("billingWallets" in f.payments.schema).toBe(false);
   expect("plan" in f.payments.schema.billingAccounts!.fields).toBe(false);
@@ -232,13 +233,10 @@ test("checkout and codes belong to the signed-in customer, without an account pl
   expect(await f.list()).toEqual([]);
   expect((await f.completed()).status).toBe(200);
   const [row] = await f.list();
-  expect(row).toMatchObject({ license: "pro", status: "active", activated: false });
-  expect(row!.code).toBeString();
+  expect(row).toMatchObject({ license: "pro", status: "active" });
   const response = await f.request("/licenses/list", undefined, f.headers);
   expect(response.headers.get("cache-control")).toContain("no-store");
-  expect((await response.json()).items[0].code).toBe(row!.code);
-  const stored = await f.adapter.findMany({ model: "billingLicenses" });
-  expect(JSON.stringify(stored)).not.toContain(row!.code!);
+  expect((await response.json()).items[0].id).toBe(row!.id);
   expect((await f.payments.licenses.list((await f.user("two@example.org")).id)).items).toEqual([]);
   expect((await f.request("/licenses/list?userId=other", undefined, f.headers)).status).toBe(400);
   expect((await f.request("/licenses/get", undefined, f.headers)).status).toBe(404);
@@ -248,54 +246,25 @@ test("checkout and codes belong to the signed-in customer, without an account pl
   });
 });
 
-test("one fingerprint wins first activation, same device retries, signed certificate pins device and product", async () => {
-  const f = await fixture();
-  await f.checkout();
-  await f.completed();
-  const [row] = await f.list();
-  const code = row!.code!;
-  const responses = await Promise.all([f.activate(code), f.activate(code, other)]);
-  expect(responses.map((r) => r.status).sort()).toEqual([200, 403]);
-  const winner = responses[0].ok ? fingerprint : other;
-  const loser = winner === fingerprint ? other : fingerprint;
-  const expected = { publicKey, product, fingerprint: winner };
-  const { token } = await (await f.activate(code, winner)).json();
-  expect(await verifyLicense(token, expected)).toEqual({
-    id: row!.id,
-    license: "pro",
-    fingerprint: winner,
-    expiresAt: row!.expiresAt,
-  });
-  await expect(verifyLicense(token, { ...expected, product: "another" })).rejects.toThrow();
-  await expect(verifyLicense(token, { ...expected, fingerprint: loser })).rejects.toThrow();
-  await expect(
-    verifyLicense(token.split(".")[0] + ".e30." + token.split(".")[2], expected),
-  ).rejects.toThrow();
-  expect((await f.list())[0]).toMatchObject({ deviceName: "Laptop", activated: true });
-  expect((await f.activate(code, loser)).status).toBe(403);
-  expect((await f.activate("x".repeat(32))).status).toBe(403);
-  expect((await f.activate(code, "bad")).status).toBe(400);
-});
-
-test("automatic renewal keeps the code and device, independent of another subscription for the same product", async () => {
+test("automatic renewal keeps the license and device, independent of another subscription for the same product", async () => {
   const f = await fixture();
   await f.checkout();
   const duplicate = await Promise.all([f.completed(), f.send("invoice.paid", f.initialInvoice)]);
   expect(duplicate.map((r) => r.status)).toEqual([200, 200]);
   const [first] = await f.list();
-  await f.activate(first!.code!);
+  await f.register(first!.id);
   expect((await f.checkout()).status).toBe(200);
   expect((await f.completed(f.second, 1)).status).toBe(200);
   const two = await f.list();
   expect(two).toHaveLength(2);
   const second = two.find((row) => row.id !== first!.id)!;
-  expect(second.code).not.toBe(first!.code);
-  expect((await f.activate(second.code!, other)).status).toBe(200);
+  expect(second.id).not.toBe(first!.id);
+  expect((await f.register(second.id, other)).status).toBe(200);
   const item = f.first.items.data[0]!;
   item.current_period_start = item.current_period_end;
   item.current_period_end += 365 * 86400;
   await f.send("customer.subscription.updated", f.first);
-  expect((await f.list()).find((row) => row.id === first!.id)!.code).toBeNull();
+  expect((await f.list()).find((row) => row.id === first!.id)!.status).toBe("unpaid");
   f.first.latest_invoice.id = "in_renewal";
   f.first.latest_invoice.lines.data[0]!.period = {
     start: item.current_period_start,
@@ -304,13 +273,9 @@ test("automatic renewal keeps the code and device, independent of another subscr
   expect((await f.send("invoice.paid", f.first.latest_invoice)).status).toBe(200);
   await f.send("invoice.paid", f.initialInvoice);
   const renewed = (await f.list()).find((row) => row.id === first!.id)!;
-  expect(renewed.code).toBe(first!.code);
+  expect(renewed.id).toBe(first!.id);
+  expect((await (await f.check(first!.id)).json()).deviceAuthorized).toBe(true);
   expect(+renewed.expiresAt).toBe(item.current_period_end * 1000);
-  expect((await f.activate(first!.code!, other)).status).toBe(403);
-  const { token } = await (await f.activate(first!.code!)).json();
-  expect((await verifyLicense(token, { publicKey, product, fingerprint })).expiresAt).toEqual(
-    renewed.expiresAt,
-  );
   f.charge.refunded = true;
   await f.send("charge.refunded", f.charge);
   expect((await f.list()).find((row) => row.id === first!.id)!.status).toBe("active");
@@ -323,10 +288,10 @@ test("a refund before checkout is honored, reversal restores access and cancella
   f.charge.refunded = true;
   expect((await f.send("charge.refunded", f.charge)).status).toBe(200);
   await f.completed();
-  expect((await f.list())[0]).toMatchObject({ status: "refunded", code: null });
+  expect((await f.list())[0]).toMatchObject({ status: "refunded" });
   f.charge.refunded = false;
   await f.send("refund.failed", { charge: "ch_1" });
-  const code = (await f.list())[0]!.code!;
+  const licenseId = (await f.list())[0]!.id;
   f.first.cancel_at = start + 3600;
   await f.send("customer.subscription.updated", f.first);
   expect((await f.list())[0]).toMatchObject({
@@ -335,7 +300,7 @@ test("a refund before checkout is honored, reversal restores access and cancella
   });
   f.first.status = "canceled";
   await f.send("customer.subscription.deleted", f.first);
-  expect((await f.activate(code)).status).toBe(403);
+  expect((await f.register(licenseId)).status).toBe(403);
   expect((await f.list())[0]!.status).toBe("canceled");
 });
 
@@ -351,25 +316,25 @@ test("activation requires a verified active and paid subscription, even on delay
   f.first.items.data[0]!.quantity = 1;
   f.first.latest_invoice.status = "open";
   await f.completed();
-  expect((await f.list())[0]!.code).toBeNull();
+  expect((await f.list())[0]!.status).toBe("unpaid");
   f.first.latest_invoice.status = "paid";
   const line = f.first.latest_invoice.lines.data[0]!;
   line.discount_amounts = [{ amount: line.amount }];
   expect((await f.send("invoice.paid", f.first.latest_invoice)).status).toBe(200);
-  expect((await f.list())[0]!.code).toBeNull();
+  expect((await f.list())[0]!.status).toBe("unpaid");
   line.discount_amounts = [{ amount: 100 }];
   await f.send("invoice.paid", f.first.latest_invoice);
-  const code = (await f.list())[0]!.code!;
+  const licenseId = (await f.list())[0]!.id;
   for (const status of ["paused", "past_due", "unpaid", "incomplete", "trialing"]) {
     f.first.status = status;
     await f.send("customer.subscription.updated", f.first);
-    expect((await f.activate(code)).status).toBe(403);
+    expect((await f.register(licenseId)).status).toBe(403);
   }
   f.first.status = "active";
   f.first.items.data[0]!.current_period_end = start + 1;
   await f.send("customer.subscription.updated", f.first);
   expect((await f.list())[0]!.status).toBe("expired");
-  expect((await f.activate(code)).status).toBe(403);
+  expect((await f.register(licenseId)).status).toBe(403);
 });
 
 test("recurring licenses coexist with an annual access-only plan, including separate products named pro", async () => {
@@ -406,12 +371,11 @@ test("parallel checkout retries share one URL and recover a completed session be
   expect(await (await f.checkout()).json()).toEqual({ url: f.sessions[1]!.url });
 });
 
-test("a delayed successful read cannot overwrite cancellation and offline certificates expire", async () => {
+test("a delayed successful read cannot overwrite cancellation", async () => {
   const f = await fixture();
   await f.checkout();
   await f.completed();
-  const [license] = await f.list();
-  const { token } = await (await f.activate(license!.code!)).json();
+
   const previous = structuredClone(f.first);
   let stale = true;
   Object.assign(f.client.subscriptions, {
@@ -425,58 +389,73 @@ test("a delayed successful read cannot overwrite cancellation and offline certif
   });
   expect((await f.send("invoice.paid", f.initialInvoice)).status).toBe(200);
   expect((await f.list())[0]!.status).toBe("canceled");
-  onTestFinished(() => setSystemTime());
-  setSystemTime(license!.expiresAt);
-  await expect(verifyLicense(token, { publicKey, product, fingerprint })).rejects.toThrow("exp");
 });
 
-test("Better Auth rate limits public activations per IP", async () => {
-  const f = await fixture(false, true);
-  for (let i = 0; i < 10; i++) expect((await f.activate("x".repeat(32))).status).toBe(403);
-  expect((await f.activate("x".repeat(32))).status).toBe(429);
-});
-
-test("activation protects database capacity even when the host IP limiter is off", async () => {
+test("two slots, atomic replacement, idempotent retries and rolling quota", async () => {
   const f = await fixture();
-  const code = "x".repeat(32);
-  const gate = Promise.withResolvers<void>();
-  const full = Promise.withResolvers<void>();
-  const lookup = f.adapter.findOne.bind(f.adapter);
-  let started = 0;
-  f.adapter.findOne = async (q) => {
-    if (++started === 4) full.resolve();
-    if (started <= 4) await gate.promise;
-    return lookup(q);
-  };
-  const pending = Array.from({ length: 4 }, () => f.activate(code));
-  try {
-    await full.promise;
-    expect((await f.activate(code)).status).toBe(429);
-    expect(started).toBe(4);
-  } finally {
-    gate.resolve();
-  }
-  for (const response of await Promise.all(pending)) expect(response.status).toBe(403);
-  expect((await f.activate(code)).status).toBe(403);
+  await f.checkout();
+  await f.completed();
+  const id = (await f.list())[0]!.id;
+  const first = await (await f.register(id)).json();
+  expect(first).toMatchObject({ deviceAuthorized: true, maxDevices: 2, replacementsRemaining: 2 });
+  expect(JSON.stringify(first)).not.toContain(laptop);
+  expect((await (await f.register(id)).json()).devices).toHaveLength(1);
+  const third = "c".repeat(64);
+  const results = await Promise.all([f.register(id, other), f.register(id, third)]);
+  expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+  const next = "d".repeat(64);
+  const change = () => f.replace(id, first.currentDeviceId, next);
+  expect((await (await change()).json()).replacementsRemaining).toBe(1);
+  const retry = await (await change()).json();
+  expect(retry.replacementsRemaining).toBe(1);
+  expect((await (await f.check(id)).json()).deviceAuthorized).toBe(false);
+  expect((await f.register(id)).status).toBe(409);
+  expect((await f.replace(id, first.currentDeviceId, laptop)).status).toBe(409);
+  const last = await (await f.replace(id, retry.currentDeviceId, laptop)).json();
+  expect(last.replacementsRemaining).toBe(0);
+  expect(last.nextReplacementAt).toBeString();
+  expect((await f.replace(id, last.currentDeviceId, next)).status).toBe(409);
+  await f.adapter.updateMany({
+    model: "billingLicenseDevices",
+    where: [
+      { field: "licenseId", value: id },
+      { field: "revokedAt", operator: "gt", value: new Date(0) },
+    ],
+    update: { revokedAt: new Date(Date.now() - 31 * 86400_000) },
+  });
+  const result = await f.replace(id, last.currentDeviceId, next);
+  expect(result.status).toBe(200);
 });
 
-test("cross-IP activation budget expires after one minute", async () => {
+test("device operations require an owner session and never expose device keys", async () => {
   const f = await fixture();
-  const reads = spyOn(f.adapter, "findOne");
-  const start = Date.now();
-  onTestFinished(() => setSystemTime());
-  setSystemTime(start);
-  const tryCode = (i: number) =>
-    f.request(
-      "/licenses/activate",
-      { code: "x".repeat(32), fingerprint },
-      { "x-forwarded-for": "192.0.2." + i },
-    );
-  for (let i = 1; i <= 100; i++) expect((await tryCode(i)).status).toBe(403);
-  const excess = await tryCode(101);
-  expect(excess.status).toBe(429);
-  expect(excess.headers.get("x-retry-after")).toBe("60");
-  expect(reads).toHaveBeenCalledTimes(100);
-  setSystemTime(start + 60_000);
-  expect((await tryCode(102)).status).toBe(403);
+  await f.checkout();
+  await f.completed();
+  const licenseId = (await f.list())[0]!.id;
+  await f.register(licenseId);
+  const path = "/licenses/list-devices";
+  expect((await f.request(path, { licenseId })).status).toBe(401);
+  const second = await f.request("/sign-up/email", {
+    name: "Other",
+    email: "other@example.org",
+    password: "example-local-password",
+  });
+  const headers = { cookie: second.headers.get("set-cookie")!.split(";")[0]! };
+  expect((await f.request(path, { licenseId }, headers)).status).toBe(404);
+  expect(
+    (
+      await f.request(
+        "/licenses/register-device",
+        { licenseId, deviceId: other, deviceName: "Other" },
+        headers,
+      )
+    ).status,
+  ).toBe(404);
+  expect((await f.request(path, { licenseId: "missing" }, f.headers)).status).toBe(404);
+  const response = await f.request(path, { licenseId }, f.headers);
+  expect(JSON.stringify(await response.json())).not.toContain("digest");
+  expect((await f.register(licenseId, "bad")).status).toBe(400);
+  const devices = await f.adapter.findMany({ model: "billingLicenseDevices" });
+  expect(devices).toHaveLength(1);
+  expect(JSON.stringify(devices)).not.toContain(laptop);
 });

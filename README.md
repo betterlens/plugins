@@ -45,7 +45,6 @@ import { stripe } from "./stripe.js";
 export const payments = billing({
   catalog,
   providers: { stripe },
-  licenses: { product: "desktop-app", privateKey: Bun.env.LICENSE_PRIVATE_KEY! },
 });
 export const auth = betterAuth({
   database,
@@ -56,7 +55,7 @@ export const auth = betterAuth({
 });
 ```
 
-Run [database migrations](packages/billing/docs/providers.md#database) and configure the [Stripe webhook](packages/billing/docs/providers.md#stripe-webhook). After [checkout](packages/billing/docs/licenses.md#buy-and-manage), use `await payments.licenses.list(session.user.id)` on the server with a verified Better Auth session. The response includes activation codes and belongs only to that customer.
+Run [database migrations](packages/billing/docs/providers.md#database) and configure the [Stripe webhook](packages/billing/docs/providers.md#stripe-webhook). After [checkout](packages/billing/docs/licenses.md#buy-and-manage), use `await payments.licenses.list(session.user.id)` on the server with a verified Better Auth session. Use its license ID for authenticated device operations.
 
 Billing runs inside your application and needs no BetterLens account. It leaves Better Auth profiles and sessions unchanged. The connector shares [read-only billing views](packages/connector/README.md#billing) automatically from version 0.3. Set `billing: false` to hide them.
 

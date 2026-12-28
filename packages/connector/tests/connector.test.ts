@@ -1,4 +1,3 @@
-import { generateKeyPairSync } from "node:crypto";
 import { expect, onTestFinished, setSystemTime, spyOn, test } from "bun:test";
 import { organization } from "better-auth/plugins";
 import { connector } from "../src/index.js";
@@ -443,10 +442,6 @@ const stripe = {
   returnUrl: "https://example.org",
 };
 
-const signing = {
-  product: "desktop",
-  privateKey: generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString(),
-};
 
 function licenseRow(userId: string, id: string, license = "desktop", status = "active") {
   return {
@@ -455,10 +450,6 @@ function licenseRow(userId: string, id: string, license = "desktop", status = "a
     status,
     expiresAt: new Date("2099-01-01T00:00:00Z"),
     subscriptionId: "PRIVATE-" + id,
-    codeHash: "PRIVATE-" + id,
-    encryptedCode: "PRIVATE",
-    fingerprint: "PRIVATE",
-    deviceName: "PRIVATE",
     revision: "PRIVATE",
     cancelAtPeriodEnd: false,
   };
@@ -472,7 +463,6 @@ function licensePlugin() {
         team: { stripe: { product: "prod_team", price: "team" } },
       },
     },
-    licenses: signing,
     providers: { stripe },
   });
 }
@@ -485,7 +475,6 @@ test("Stripe customers with only packs, licenses or an open checkout are not sub
       packs: { small: { credits: 10, stripe: { product: "prod_pack", price: "pack" } } },
       licenses: { desktop: { stripe: { product: "prod_year", price: "year" } } },
     },
-    licenses: signing,
     providers: { stripe },
     credits: { now: time.now },
   });

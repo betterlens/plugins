@@ -5,7 +5,6 @@ import { credits, type CreditOptions, type Credits } from "./credits/index.js";
 import { assertTransactional } from "./credits/balance.js";
 import { schema } from "./credits/schema.js";
 import { licenseSchema, licenses, type Licenses } from "./licenses/index.js";
-import type { SigningOptions } from "./licenses/signature.js";
 import { plans, type PlanSync, type RegisteredProviders } from "./subscriptions/index.js";
 import { checkouts } from "./payments/checkout.js";
 import { revenuecat } from "./payments/revenuecat/index.js";
@@ -34,8 +33,7 @@ export interface StripeConfig {
 export interface BillingOptions<C extends Settings = Settings> {
   catalog: C;
   providers: { stripe?: StripeConfig; revenuecat?: RevenueCatConfig };
-  credits?: Omit<CreditOptions, "initialCredits">;
-  licenses?: SigningOptions;
+  credits?: CreditOptions;
 }
 
 /* The catalog determines the schema and routes. A purchase never needs a dummy plan. */
@@ -49,11 +47,7 @@ export function configure<const C extends Settings>(options: BillingOptions<C>) 
   );
   const { hasSubscriptions, hasCredits, licenseNames } = config;
   const hasLicenses = licenseNames.length > 0;
-  if (hasLicenses && !options.licenses) throw new Error("Licenses require certificate signing");
-  if (options.licenses && !hasLicenses) throw new Error("Signing requires a license");
   if (options.credits && !hasCredits) throw new Error("No credit offers configured");
-  if (options.credits && "initialCredits" in options.credits)
-    throw new Error("Initial credits are only supported by a standalone wallet");
   const now = options.credits?.now ?? (() => new Date());
   let db: DBAdapter;
   function database() {
@@ -62,8 +56,8 @@ export function configure<const C extends Settings>(options: BillingOptions<C>) 
   }
   const registered: RegisteredProviders<Plan<C>> = {};
   const checkout = checkouts(database, now, registered);
-  const wallet = hasCredits ? credits(options.credits) : undefined;
-  const licensing = options.licenses && licenses(database, licenseNames, now, options.licenses);
+  const wallet = hasCredits ? credits(options.credits, hasSubscriptions) : undefined;
+  const licensing = hasLicenses ? licenses(database, config.licenseLimits, now) : undefined;
   const subscriptions = hasSubscriptions ? plans(config, checkout, registered, now, wallet) : undefined;
   const services = { database, now, catalog: config, checkout, wallet, licenses: licensing, subscriptions };
   const web = providers.stripe && stripe<C>(providers.stripe, services);
@@ -92,7 +86,6 @@ export function configure<const C extends Settings>(options: BillingOptions<C>) 
       assertTransactional(ctx.adapter);
       if (db && db !== ctx.adapter) throw new Error("Create a billing instance per auth instance");
       db = ctx.adapter;
-      licensing?.bind(ctx.secretConfig);
       subscriptions?.bind(db, ctx.logger);
       wallet?.bind(db);
     },

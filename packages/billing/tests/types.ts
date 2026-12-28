@@ -56,7 +56,6 @@ export function typedCheckout(stripe: StripeConfig) {
   });
   const plugin = billing({
     catalog: { licenses: { pro: { stripe: { product: "prod_year", price: "year" } } } },
-    licenses: { product: "test", privateKey: "test" },
     providers: { stripe },
   });
   const auth = betterAuth({ plugins: [plugin] });
@@ -65,9 +64,9 @@ export function typedCheckout(stripe: StripeConfig) {
   void client.$Infer.Session.user.plan;
   client.stripe.checkout({ license: "pro" });
   client.licenses.list();
-  client.licenses.activate({ code: "code", fingerprint: "hash" });
-  // @ts-expect-error Activation always needs a fingerprint.
-  client.licenses.activate({ code: "code" });
+  client.licenses.registerDevice({ licenseId: "id", deviceId: "hash", deviceName: "Mac" });
+  // @ts-expect-error Registration requires a device ID.
+  client.licenses.registerDevice({ licenseId: "id", deviceName: "Mac" });
   // @ts-expect-error A license-only app has no wallet.
   client.credits.balance();
   // @ts-expect-error A license-only app has no subscription checkout.
@@ -86,7 +85,6 @@ export function typedSubscriptions(stripe: StripeConfig) {
       subscriptions: { pro: { credits: 100, stripe: { product: "prod_month", price: "month" } } },
       licenses: { pro: { stripe: { product: "prod_year", price: "year" } } },
     },
-    licenses: { product: "test", privateKey: "test" },
     providers: { stripe },
   });
   const auth = betterAuth({ plugins: [plugin] });

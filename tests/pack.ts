@@ -166,9 +166,7 @@ try {
     import {InferServerPlugin} from "better-auth/client/plugins";
     import {createAuthClient} from "better-auth/client";
     const stripe={client:new Stripe("sk_test_mock"),livemode:false,webhookSecret:"whsec_test",returnUrl:"https://example.org"};
-    import {generateKeyPairSync} from "node:crypto";
-    const privateKey=generateKeyPairSync("ed25519").privateKey.export({format:"pem",type:"pkcs8"}).toString();
-    const licensing=billing({catalog,providers:{stripe},licenses:{privateKey,product:"desktop"}});
+    const licensing=billing({catalog,providers:{stripe}});
     const key="local-only-betterlens-connector-1234";
     const licenseAuth=betterAuth({...config,plugins:[licensing,connector({transport: "http",apiKey:key,experimentalNameSearch:true})]});
     const client=createAuthClient({plugins:[InferServerPlugin<typeof licenseAuth,"betterlens-billing">()]});
@@ -176,16 +174,16 @@ try {
     const valid:Order={license:"pro"};
     // @ts-expect-error This catalog has no wallet.
     const wallet=client.credits;
-    const activate=client.licenses.activate;
+    const register=client.licenses.registerDevice;
     const list=client.licenses.list;
     // @ts-expect-error The TOML contains no license named gold.
     const invalid:Order={license:"gold"};
     await (await getMigrations(licenseAuth.options)).runMigrations();
-    checkTables("billingAccounts","billingLicenses");
+    checkTables("billingAccounts","billingLicenses","billingLicenseDevices");
     await licenseAuth.$context;
     const features=await licenseAuth.handler(new Request(config.baseURL+"/api/auth/betterlens/features",{headers:{authorization:"Bearer "+key}}));
     deepStrictEqual(await features.json(),{version:1,sessions:true,nameSearch:true,organizations:false,plans:false,credits:false,licenses:true,waitlist:false});
-    if(!licenseAuth.api.activateLicense || (await licensing.licenses.list("new")).items.length) throw Error("Invalid license");
+    if(!licenseAuth.api.registerDevice || (await licensing.licenses.list("new")).items.length) throw Error("Invalid license");
     const pro={credits:0,stripe:{product:"prod_pro",price:"price_monthly"},revenuecat:{ios:"monthly",android:"monthly"}};
     const plugin=billing({catalog:{subscriptions:{pro}},providers:{
       stripe,
@@ -194,7 +192,7 @@ try {
     await (await getMigrations(options)).runMigrations();
     const auth=betterAuth(options);
     if(!auth.api.beginCheckout || !auth.api.stripeCheckout || !auth.api.stripePortal || !auth.api.stripeWebhook || !auth.api.revenueCatWebhook)throw Error("Missing endpoints");
-    checkTables("billingAccounts","billingLicenses","waitlist");
+    checkTables("billingAccounts","billingLicenses","billingLicenseDevices","waitlist");
     const summary=await auth.handler(new Request(config.baseURL+"/api/auth/betterlens/waitlist/overview",{headers:{authorization:"Bearer "+key}}));
     deepStrictEqual((await summary.json()).total,0);
     db.close();`,

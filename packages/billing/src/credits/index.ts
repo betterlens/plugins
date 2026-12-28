@@ -30,7 +30,7 @@ export interface CreditOptions {
   now?: () => Date;
 }
 
-export function credits(options: CreditOptions = {}) {
+export function credits(options: CreditOptions = {}, recurring = false) {
   const { idempotencyHours = 24 } = options;
   const idempotencyMs = idempotencyHours * 3_600_000;
   if (
@@ -41,6 +41,7 @@ export function credits(options: CreditOptions = {}) {
     throw new RangeError("Invalid idempotencyHours");
 
   const config: WalletConfig = {
+    recurring,
     idempotencyMs,
     reservationTimeoutMs: amount(options.reservationTimeoutSeconds ?? 900) * 1000,
     initialCredits: amount(options.initialCredits ?? 0, true),

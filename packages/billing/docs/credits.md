@@ -86,7 +86,7 @@ Set `credits.serviceToken` on the server to enable the POST routes. Use a separa
 
 ## Standalone wallet
 
-Register `const payments = billing({ credits: {} })` in Better Auth for a wallet without a catalog or payment provider. Only this mode accepts `initialCredits`, which defaults to zero.
+Register `const payments = billing({ credits: {} })` in Better Auth for a wallet without a catalog or payment provider. `initialCredits` defaults to zero. With subscriptions the opening allowance has no expiry and is replaced by the first paid period. Without subscriptions it is permanent. Purchased packs remain separate in both cases.
 
 After Better Auth initializes, trusted server code can fund the wallet. Use a unique payment reference and reuse it for the corresponding refund.
 

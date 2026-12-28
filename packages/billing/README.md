@@ -5,7 +5,7 @@ A Better Auth plugin for account subscriptions, permanent credit packs and recur
 | What you sell | Start here |
 | --- | --- |
 | Monthly plans and credit packs on web and mobile | [Subscription catalog](examples/subscriptions.toml) and the example below |
-| Recurring device licenses | [License catalog](examples/licenses.toml) and [checkout, activation and offline verification](docs/licenses.md) |
+| Recurring device licenses | [License catalog](examples/licenses.toml) and [checkout, registration and replacement](docs/licenses.md) |
 | Credits managed by your own backend | [Standalone wallet](docs/credits.md#standalone-wallet) |
 
 ## 1. Install
@@ -116,5 +116,5 @@ With a paid Pro subscription and one pack, this returns `{ plan: "pro", availabl
 
 - [Subscriptions](docs/subscriptions.md) covers checkout, plan access, JWTs and conflicting purchases.
 - [Credits](docs/credits.md) covers spending, reservations, retries and refunds.
-- [Licenses](docs/licenses.md) covers recurring purchases, device activation and offline verification.
+- [Licenses](docs/licenses.md) covers recurring purchases, device registration and replacement.
 - [Providers](docs/providers.md) covers setup, price changes, webhooks and database tables.

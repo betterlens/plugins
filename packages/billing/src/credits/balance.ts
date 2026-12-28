@@ -12,6 +12,7 @@ export function assertTransactional(adapter: DBAdapter) {
 
 export interface WalletConfig {
   initialCredits: number;
+  recurring: boolean;
   idempotencyMs: number;
   reservationTimeoutMs: number;
   now: () => Date;
@@ -20,13 +21,14 @@ export interface WalletConfig {
 
 type StoredBalance = Pick<
   Wallet,
-  "permanentCredits" | "periodCredits" | "periodExpiresAt" | "reservedCredits"
+  "periodId" | "permanentCredits" | "periodCredits" | "periodExpiresAt" | "reservedCredits"
 >;
 
 export function balance(w: StoredBalance, now: Date) {
   const { permanentCredits, reservedCredits } = w;
   const live = w.periodExpiresAt && w.periodExpiresAt > now;
-  const periodCredits = live ? w.periodCredits : 0;
+  // The opening allowance has no receipt or expiry. A paid period replaces it.
+  const periodCredits = live || (w.periodId === null && !w.periodExpiresAt) ? w.periodCredits : 0;
   const available = signedAmount(periodCredits + permanentCredits);
   // A deficit can expire. Leave room to return every reservation without relying on it.
   signedAmount(Math.max(0, periodCredits) + Math.max(0, permanentCredits) + reservedCredits);
@@ -62,8 +64,8 @@ async function openingBalance(db: Tx, userId: string, config: WalletConfig): Pro
     userId,
     periodId: null,
     periodExpiresAt: null,
-    permanentCredits: config.initialCredits,
-    periodCredits: 0,
+    permanentCredits: config.recurring ? 0 : config.initialCredits,
+    periodCredits: config.recurring ? config.initialCredits : 0,
     reservedCredits: 0,
   };
 }
@@ -72,7 +74,7 @@ async function storedBalance(db: DBAdapter, userId: string, now: Date) {
   const row = await db.findOne<StoredBalance>({
     model: "billingWallets",
     where: [{ field: "userId", value: identifier(userId) }],
-    select: ["periodCredits", "permanentCredits", "reservedCredits", "periodExpiresAt"],
+    select: ["periodId", "periodCredits", "permanentCredits", "reservedCredits", "periodExpiresAt"],
   });
   return row ? balance(row, now) : null;
 }

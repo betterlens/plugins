@@ -1,2 +1,4 @@
 [licenses.pro]
 stripe = { product = "prod_license_pro", price = "price_pro_annual" }
+maxDevices = 2
+maxReplacementsPerMonth = 2

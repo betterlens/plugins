@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { billing as createBilling } from "../src/index.js";
 import { clock, setup, token } from "../../../tests/helpers.js";
 
-async function fixture() {
+async function fixture(initialCredits = 0) {
   const time = clock();
   const config = {
     subscriptions: {
@@ -32,7 +32,7 @@ async function fixture() {
   let destination: string | undefined;
   const billing = createBilling({
     catalog: config,
-    credits: { now: time.now, reservationTimeoutSeconds: 30 },
+    credits: { initialCredits, now: time.now, reservationTimeoutSeconds: 30 },
     providers: {
       revenuecat: {
         entitlement: "paid",
@@ -730,4 +730,15 @@ test("packs alone require no entitlement, count quantities once and keep credits
   time.advance(30 * 86400000);
   expect(await stats()).toEqual({ packs: 0, credits: 0 });
   expect((await plugin.credits.balance(id)).available).toBe(50);
+});
+
+test("the first paid period replaces the opening allowance, even with an outstanding hold", async () => {
+  const { wallet, id, time, send, balance } = await fixture(15);
+  expect((await balance()).available).toBe(15);
+  const hold = time.operationId();
+  await wallet.reserve(id, hold, 8);
+  expect((await balance()).available).toBe(7);
+  expect((await send("INITIAL_PURCHASE")).status).toBe(200);
+  await wallet.settle(id, hold, 3);
+  expect(await balance()).toMatchObject({ available: 100, permanentCredits: 0 });
 });

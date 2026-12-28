@@ -9,7 +9,7 @@ type Plan = {
   planExpiresAt: Date | null;
 };
 type Credits = { periodCredits: number; permanentCredits: number; reservedCredits: number };
-type Wallet = Credits & { periodExpiresAt: Date | null };
+type Wallet = Credits & { periodId: string | null; periodExpiresAt: Date | null };
 type License = { license: string; status: string; expiresAt: Date };
 const licenseModel = "billingLicenses";
 
@@ -32,7 +32,7 @@ const accounts = {
 };
 const wallets = {
   model: "billingWallets",
-  select: ["userId", "periodCredits", "permanentCredits", "reservedCredits", "periodExpiresAt"],
+  select: ["userId", "periodId", "periodCredits", "permanentCredits", "reservedCredits", "periodExpiresAt"],
 };
 
 function plan(account?: Plan) {

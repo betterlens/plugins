@@ -1,5 +1,4 @@
 /* Local integration fixture for dashboard tests. Uses synthetic accounts only. */
-import { generateKeyPairSync } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { betterAuth } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
@@ -14,12 +13,6 @@ async function fixture(teams: boolean) {
     catalog: {
       subscriptions: { pro: { credits: 100, stripe: { product: "prod_month", price: "month" } } },
       licenses: { desktop: { stripe: { product: "prod_year", price: "year" } } },
-    },
-    licenses: {
-      product: "desktop",
-      privateKey: generateKeyPairSync("ed25519")
-        .privateKey.export({ format: "pem", type: "pkcs8" })
-        .toString(),
     },
     providers: {
       stripe: {
@@ -115,8 +108,6 @@ async function fixture(teams: boolean) {
       expiresAt: days(350),
       status: "active",
       revision: "PRIVATE",
-      codeHash: "PRIVATE",
-      encryptedCode: "PRIVATE",
       cancelAtPeriodEnd: false,
     });
     await wallet.credits.renew("one", { id: "period", amount: 100, expiresAt: days(25) });

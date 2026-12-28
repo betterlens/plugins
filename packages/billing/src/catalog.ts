@@ -12,7 +12,16 @@ const prices = {
 const settings = z.strictObject({
   subscriptions: z.record(id, z.strictObject({ credits: z.int().nonnegative(), ...prices })).optional(),
   packs: z.record(id, z.strictObject({ credits: z.int().positive(), ...prices })).optional(),
-  licenses: z.record(id, z.strictObject({ stripe: stripeOffer })).optional(),
+  licenses: z
+    .record(
+      id,
+      z.strictObject({
+        stripe: stripeOffer,
+        maxDevices: z.int().min(1).max(1000).default(1),
+        maxReplacementsPerMonth: z.int().min(0).max(1000).default(2),
+      }),
+    )
+    .optional(),
 });
 
 export type Settings = z.input<typeof settings>;
@@ -121,6 +130,7 @@ export function catalog<P extends string>(input: unknown, providers: Provider[],
     revenuecat,
     entitlement: entitlement ?? "",
     licenseNames,
+    licenseLimits: new Map(Object.entries(licenses ?? {})),
     hasPacks,
     hasSubscriptions,
     hasCredits: hasPacks || Object.values(allowances).some((n) => n > 0),

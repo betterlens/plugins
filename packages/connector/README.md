@@ -100,7 +100,7 @@ The connector advertises `nameSearch: true` in `/betterlens/features`. In **User
 
 ### Billing
 
-The connector reads the views provided by `@betterlens/billing` for the configured catalog. Set `billing: false` to disable them. Reads never refresh a provider, initialize a wallet, settle a charge, sign a certificate or release a hold. A stored hold can remain visible until the next billing operation. An unused wallet has no recorded balance. Available credits already exclude reservations and may be negative.
+The connector reads the views provided by `@betterlens/billing` for the configured catalog. Set `billing: false` to disable them. Reads never refresh a provider, initialize a wallet, settle a charge or release a hold. A stored hold can remain visible until the next billing operation. An unused wallet has no recorded balance. Available credits already exclude reservations and may be negative.
 
 Subscription and credit directories return `items` for up to 25 accounts ordered by user ID. Start without parameters. Pass the returned `next` as `?after=...` or `previous` as `?before=...`. Each page uses one range read and at most one lookup for all names and emails. There is no total count or offset. Disabled directories return 404.
 
@@ -112,7 +112,7 @@ The subscription list and overview count require a paid plan from the current ca
 - `GET /betterlens/billing/licenses?userId=USER_ID` lists one owner’s licenses across all statuses. Keep the same filter when passing `&after=NEXT` or `&before=PREVIOUS`. Use the returned cursors, which refer to license IDs.
 - `GET /betterlens/billing?userId=USER_ID` includes the active licenses in the account summary. If more than 100 are active, the summary returns `licenses: null`. Use the directory for all pages.
 
-The directory fetches up to 26 rows to detect the next page and looks up the owners in one batch. A customer can appear on successive pages. Codes, fingerprints, device names and Stripe identifiers stay private. A license-only catalog skips billing counts on the overview.
+The directory fetches up to 26 rows to detect the next page and looks up the owners in one batch. A customer can appear on successive pages. Device records and Stripe identifiers stay private. A license-only catalog skips billing counts on the overview.
 
 ### Database load
 

@@ -4,7 +4,6 @@ import { assertTransactional } from "./credits/balance.js";
 import { schema } from "./credits/schema.js";
 import { configure, type BillingOptions } from "./plugin.js";
 import type { Licenses } from "./licenses/index.js";
-import type { SigningOptions } from "./licenses/signature.js";
 import type { Settings, StripeOffer } from "./catalog.js";
 
 export {
@@ -14,10 +13,9 @@ export {
   type Period,
   type Refund,
 } from "./credits/index.js";
-export { verifyLicense, type License, type SigningOptions } from "./licenses/signature.js";
 export type { CreditOptions, BillingOptions, Settings as BillingCatalog };
 
-type CreditsOnly = { credits: CreditOptions; catalog?: never; providers?: never; licenses?: never };
+type CreditsOnly = { credits: CreditOptions; catalog?: never; providers?: never };
 
 function standalone(options: CreditOptions) {
   const wallet = credits(options);
@@ -70,7 +68,7 @@ type Routes<O extends BillingOptions, C = O["catalog"]> =
   | (C extends WithPlans ? "getSubscription" | "refreshSubscription" : never)
   | (C extends WithPlans | WithLicenses ? "cancelCheckout" : never)
   | (O extends SubscriptionsOn<"revenuecat"> ? "beginCheckout" : never)
-  | (C extends WithLicenses ? "listLicenses" | "activateLicense" : never)
+  | (C extends WithLicenses ? keyof Licenses["endpoints"] : never)
   | (WalletEnabled<C> extends true ? keyof Credits["endpoints"] : never)
   | (O["providers"] extends { stripe: unknown } ? "stripeCheckout" | "stripePortal" | "stripeWebhook" : never)
   | (O["providers"] extends { revenuecat: unknown } ? "revenueCatWebhook" : never);
@@ -93,13 +91,11 @@ type BillingPlugin<O extends BillingOptions, P extends Plugin<O> = Plugin<O>> = 
 };
 
 export function billing(options: CreditsOnly): ReturnType<typeof standalone>;
-export function billing<const O extends BillingOptions>(
-  options: O & Channels & (O["catalog"] extends WithLicenses ? { licenses: SigningOptions } : unknown),
-): BillingPlugin<O>;
+export function billing<const O extends BillingOptions>(options: O & Channels): BillingPlugin<O>;
 export function billing<const C extends Settings>(options: CreditsOnly | BillingOptions<C>) {
-  if (Object.keys(options).some((key) => !["catalog", "providers", "credits", "licenses"].includes(key)))
+  if (Object.keys(options).some((key) => !["catalog", "providers", "credits"].includes(key)))
     throw new Error("Unknown billing option");
   if (options.providers !== undefined) return configure(options).plugin;
-  if (!options.credits || options.catalog || options.licenses) throw new Error("Missing billing catalog");
+  if (!options.credits || options.catalog) throw new Error("Missing billing catalog");
   return standalone(options.credits);
 }

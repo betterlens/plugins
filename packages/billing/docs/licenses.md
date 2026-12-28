@@ -1,81 +1,33 @@
 # Recurring device licenses
 
-Each Stripe subscription buys one license for one device. An account can buy several copies of the same license and keep a separate SaaS plan. Only the SaaS plan affects the account's plan and credit allowance.
+Use a [license catalog](../examples/licenses.toml) with Stripe. Each paid recurring Stripe item creates a license for its owner. Renewals update the same record and preserve registrations. The account subscriptions and credits modules are independent.
 
-## Server setup
-
-Set a recurring Stripe price in [billing.toml](../examples/licenses.toml). The price determines the renewal interval, for example monthly, quarterly or yearly. Use distinct Stripe products for separate offers. A subscription and a license may share a catalog name.
-
-~~~toml
-[licenses.pro]
-stripe = { product = "prod_license_pro", price = "price_pro_annual" }
-~~~
-
-Add a dedicated Ed25519 signing key in PEM format. Keep the private key on the server and bundle only the public key in the desktop app. The product identifies the application in the certificate.
-
-~~~ts
-import { billing } from "@betterlens/billing";
-import { betterAuth } from "better-auth";
-import catalog from "./billing.toml";
-import { database } from "./database.js";
-import { stripe } from "./stripe.js";
-
-export const payments = billing({
-  catalog,
-  providers: { stripe },
-  licenses: { product: "desktop-app", privateKey: Bun.env.LICENSE_PRIVATE_KEY! },
-});
-export const auth = betterAuth({ database, plugins: [payments] });
-~~~
-
-Apply [Better Auth migrations](providers.md#database), register the [Stripe webhook](providers.md#stripe-webhook) and enable the Stripe customer portal for managing subscriptions. The plugin uses `billingLicenses`. Previous one-time payments and account certificates have no migration or compatibility path in this version.
+Each license offer accepts an integer `maxDevices` (1–1000, default 1) and `maxReplacementsPerMonth` (0–1000, default 2). The replacement window is a rolling 30 days. A value of zero disables replacements.
 
 ## Buy and manage
 
-Use the signed-in Better Auth session for these requests.
+Configure [Stripe and the webhook](providers.md#stripe), apply the [database migrations](providers.md#database) and enable the hosted customer portal. All paths below are relative to the Better Auth base path. Each operation requires an owner session.
 
-| Action | Request |
-| --- | --- |
-| Buy another copy | `POST /api/auth/stripe/checkout` with `{ "license": "pro" }` |
-| List this account's licenses | `GET /api/auth/licenses/list` |
-| Manage billing | `POST /api/auth/stripe/portal` with `{}` |
+| Operation | Request | Result |
+| --- | --- | --- |
+| Purchase | POST /stripe/checkout with {"license":"pro"} | Open the returned URL in a browser |
+| Billing | POST /stripe/portal with {} | Open a fresh portal URL |
+| Find licenses | GET /licenses/list with optional after cursor | Up to 50 items, optional next cursor |
+| List devices | POST /licenses/list-devices with licenseId | Active device records and remaining allowance |
+| Register | POST /licenses/register-device with licenseId, deviceId, deviceName | Idempotent for a registered device |
+| Check | POST /licenses/check with licenseId, deviceId | Current license and device status |
+| Replace | POST /licenses/replace-device with registration fields and replaceId | Revoke that row and register the caller in one transaction |
 
-Redirect the browser to the returned `url` for checkout or the portal. A new purchase creates a separate subscription. Stripe renews existing subscriptions automatically. A repeated open checkout returns the same link. If checkout recovery reports `409 LICENSE_CHECKOUT_COMPLETED`, reload the list before offering another purchase.
+A verified positive payment, a matching invoice line and one active recurring item of quantity one are required. The checkout return page cannot grant access. A scheduled cancellation caps the expiry. A full refund of the current invoice revokes access. Apps that sell a single license per person should check existing purchases before offering checkout.
 
-Use `client.licenses.list()` in the web account page or `await payments.licenses.list(userId)` on a trusted server. The list returns `items` and an optional `next` cursor. Pass it as `?after=...` for the next 50 entries. Each entry contains an ID, license name, status, expiry, cancellation flag, activation flag, optional device name and the code while active. Display the code privately to its owner. The plugin sends no email.
+## Device identity and limits
 
-The plugin encrypts codes with Better Auth's secret configuration and indexes a hash for activation. Preserve the decryption keys when rotating secrets. Keep codes, fingerprints and certificates out of logs. The read-only connector shares only license IDs, names, statuses and expiries with the dashboard.
+Generate 32 random bytes once per installation. Store them in the local system keychain and send the 64 lowercase hex characters as deviceId over HTTPS. The server stores a digest. The public row identifier in devices[].id is used for replaceId. It cannot identify a device for check or registration. Names are display labels of up to 100 characters.
 
-## Activate and refresh
+Check both status == "active" and deviceAuthorized on the same response. Refreshes update lastSeenAt. Responses include expiresAt, cancelAtPeriodEnd, currentDeviceId, devices, maxDevices, replacementsRemaining and nextReplacementAt. Never expose the account session or device ID in logs. The connector sees only the license projection. The application owns the refresh schedule and any local grace period.
 
-The desktop app sends a public `POST /api/auth/licenses/activate` over HTTPS. The code authorizes the request. The app supplies a stable fingerprint as 64 lowercase hex characters and an optional device label.
+Registration and replacement lock the parent license before counting slots. An occupied slot or exhausted allowance returns 409. Refresh before retrying. Repeating a completed replacement for the same device does not spend another replacement. There is no separate release endpoint. Sharing one mailbox cannot register an unlimited number of installations. Copying client state or modifying the application is outside this model.
 
-~~~json
-{
-  "code": "example0123456789abcdefghijklmno",
-  "fingerprint": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-  "deviceName": "Laptop"
-}
-~~~
+## Database change
 
-The first successful request binds the fingerprint. Repeating the request on the same device returns a new signed `{ token }` for the current paid period. A different fingerprint, invalid code or inactive license returns HTTP 403. Each plugin instance accepts up to 100 activation attempts per rolling minute with four in flight. Excess requests receive HTTP 429 before a license lookup. The Better Auth rate-limit rule allows ten attempts per IP per minute. Enable rate limiting and configure trusted proxy headers in the host.
-
-## Offline verification
-
-~~~ts
-import { verifyLicense } from "@betterlens/billing";
-
-const license = await verifyLicense(token, {
-  publicKey: pinnedPublicKey,
-  product: "desktop-app",
-  fingerprint: localFingerprint,
-});
-~~~
-
-Verification checks the Ed25519 signature, certificate type, product, device fingerprint and expiry. The subject is the license ID. Check the returned `license` name before granting edition-specific features. A client-supplied fingerprint provides basic copy protection and can be spoofed.
-
-Renewal keeps the code and fingerprint. Repeat activation after payment to refresh the offline certificate. Scheduled cancellation caps expiry at the earlier of the cancellation date and the paid period end. A full refund of the current invoice or an inactive subscription blocks new certificates. An existing offline certificate remains usable until its signed expiry.
-
-The supported purchase is a single recurring item of quantity one, with a positive charge for the license after discounts, a paid invoice and one successful Stripe payment intent. Trials, unpaid invoices and zero-cost periods do not issue certificates.
-
-[Back to setup](../README.md)
+New installations use Better Auth migrations. For an existing code-based deployment, back up the database, stop the old application and remove its required code columns before enabling new writes. The [PostgreSQL migration](../examples/remove-license-codes.sql) preserves paid licenses. For SQLite rebuild billingLicenses using the current Better Auth schema, retaining id, userId, subscriptionId, license, status, expiresAt, cancelAtPeriodEnd and revision. Run the Better Auth migration to create billingLicenseDevices. Existing owners sign in to register their devices.
