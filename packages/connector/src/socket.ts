@@ -64,14 +64,23 @@ export function connect(apiKey: string, read: Reader) {
   });
   let current = "";
   let stopped = false;
+  let retryDelay = 30_000;
   let retry: ReturnType<typeof setTimeout> | undefined;
-  socket.on("connected", ({ client }) => { current = client; });
+  socket.on("connected", ({ client }) => {
+    current = client;
+    retryDelay = 30_000;
+  });
   socket.on("connecting", () => { current = ""; });
   socket.on("disconnected", ({ code }) => {
     current = "";
     if (stopped) return;
-    if (code === 4502) {
-      retry = setTimeout(() => socket.connect(), 120000 + Math.random() * 180000);
+    if (code === 4501) {
+      // The app may start before its key is registered in BetterLens.
+      if (retryDelay === 30_000) console.warn("[BetterLens] Check the connector key. Retrying automatically.");
+      retry = setTimeout(() => socket.connect(), retryDelay).unref();
+      retryDelay = Math.min(retryDelay * 2, 300_000);
+    } else if (code === 4502) {
+      retry = setTimeout(() => socket.connect(), 120_000 + Math.random() * 180_000);
     } else {
       console.warn("[BetterLens] Connection refused. Check the connector key and project access.");
     }

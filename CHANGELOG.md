@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- **Connector 0.3.2** retries automatically if the app starts before its key is registered. No restart is required.
+
 ## 0.4.0
 
 - **Billing 0.2.0** renames the required Stripe setting `live` to `livemode`. Set `providers.stripe.allowPromotionCodes` to `true` to enable codes for account subscriptions and skip card collection when the total is zero. Codes are off by default.

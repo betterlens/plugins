@@ -41,6 +41,8 @@ export const auth = betterAuth({
 
 The connector opens `wss://ws.betterlens.dev/connection/websocket` and verifies the signature, destination and expiration of each read. Up to two instances stay connected per project. Extra replicas wait two to five minutes between attempts. A read goes to one instance only. Use separate projects for local development and production.
 
+If the app starts before BetterLens recognizes its key, the connector retries after 30 seconds, then doubles the delay up to five minutes. Register the same key in BetterLens and the app connects automatically.
+
 To rotate the key, choose **Edit → Rotate key** and restart the server with the new variable. To disable the connector, remove the plugin.
 
 ## Short-lived serverless functions

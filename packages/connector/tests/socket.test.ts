@@ -1,6 +1,7 @@
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
-import { expect, test } from "bun:test";
-import { verifier } from "../src/socket.js";
+import { expect, jest, spyOn, test } from "bun:test";
+import { Centrifuge } from "centrifuge";
+import { connect, verifier } from "../src/socket.js";
 import { connector } from "../src/index.js";
 
 const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -29,4 +30,29 @@ test("only the intended client can accept a signed read, once", () => {
   expect(read(command(Date.now() + 60000), client)).toBeUndefined();
   expect(read(data, client)?.action).toBe("users");
   expect(read(data, client)).toBeUndefined();
+});
+
+test("an unregistered key retries until connected without restarting the app", () => {
+  jest.useFakeTimers();
+  let socket: Centrifuge;
+  const attempts = spyOn(Centrifuge.prototype, "connect").mockImplementation(function (this: Centrifuge) {
+    socket = this;
+  });
+  try {
+    connect(project, async () => ({}));
+    for (const delay of [30, 60, 120, 240, 300, 300]) {
+      attempts.mockClear();
+      socket!.emit("disconnected", { code: 4501, reason: "Invalid key" });
+      jest.advanceTimersByTime(delay * 1000 - 1);
+      expect(attempts).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(1);
+      expect(attempts).toHaveBeenCalledTimes(1);
+    }
+    socket!.emit("connected", { client, transport: "websocket" });
+    jest.advanceTimersByTime(600_000);
+    expect(attempts).toHaveBeenCalledTimes(1);
+  } finally {
+    attempts.mockRestore();
+    jest.useRealTimers();
+  }
 });
