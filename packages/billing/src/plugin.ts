@@ -3,7 +3,7 @@ import { accountSchema } from "./accounts.js";
 import { catalog, type Catalog, type Plan, type Provider, type Settings } from "./catalog.js";
 import { credits, type CreditOptions, type Credits } from "./credits/index.js";
 import { assertTransactional } from "./credits/balance.js";
-import { schema } from "./credits/schema.js";
+import { schema, welcomeSchema } from "./credits/schema.js";
 import { licenseSchema, licenses, type Licenses } from "./licenses/index.js";
 import { plans, type PlanSync, type RegisteredProviders } from "./subscriptions/index.js";
 import { checkouts } from "./payments/checkout.js";
@@ -68,7 +68,12 @@ export function configure<const C extends Settings>(options: BillingOptions<C>) 
 
   const plugin = {
     id: "betterlens-billing" as const,
-    schema: { ...accountSchema(config), ...(wallet && schema), ...(licensing && licenseSchema) },
+    schema: {
+      ...accountSchema(config),
+      ...(wallet && schema),
+      ...(options.credits?.initialCredits ? welcomeSchema : {}),
+      ...(licensing && licenseSchema),
+    },
     rateLimit: licensing?.rateLimit,
     endpoints: {
       ...(subscriptions && {

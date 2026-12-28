@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { DBAdapter, DBTransactionAdapter as Tx } from "better-auth";
 import { amount, CreditError, identifier, signedAmount, type Reservation, type Wallet } from "./schema.js";
 
@@ -56,16 +57,37 @@ function overdue(userId: string, now: Date) {
   ];
 }
 
-/* The first writer creates the wallet. A read only needs the opening balance. */
+/* Claim the opening allowance in the same transaction as the wallet. */
+async function claimWelcome(db: Tx, userId: string, email: string) {
+  const accounts = await db.findMany<{ providerId: string; accountId: string }>({
+    model: "account",
+    where: [{ field: "userId", value: userId }, { field: "providerId", operator: "ne", value: "credential" }],
+    select: ["providerId", "accountId"],
+  });
+  const identities = accounts.map(({ providerId, accountId }) => providerId + ":" + accountId);
+  if (!identities.length) identities.push("email:" + email.trim().toLowerCase());
+  let eligible = true;
+  for (const identity of identities.sort()) {
+    const identityHash = createHash("sha256").update(identity).digest("hex");
+    const model = "billingWelcomeCredits";
+    if (await db.findOne({ model, where: [{ field: "identityHash", value: identityHash }] })) eligible = false;
+    else await db.create({ model, data: { identityHash } });
+  }
+  return eligible;
+}
+
 async function openingBalance(db: Tx, userId: string, config: WalletConfig): Promise<Wallet> {
-  const owner = await db.findOne({ model: "user", where: [{ field: "id", value: userId }], select: ["id"] });
+  const owner = await db.findOne<{ email: string }>({
+    model: "user", where: [{ field: "id", value: userId }], select: ["email"],
+  });
   if (!owner) throw new CreditError("UNKNOWN_USER");
+  const opening = config.initialCredits && await claimWelcome(db, userId, owner.email) ? config.initialCredits : 0;
   return {
     userId,
     periodId: null,
     periodExpiresAt: null,
-    permanentCredits: config.recurring ? 0 : config.initialCredits,
-    periodCredits: config.recurring ? config.initialCredits : 0,
+    permanentCredits: config.recurring ? 0 : opening,
+    periodCredits: config.recurring ? opening : 0,
     reservedCredits: 0,
   };
 }
@@ -84,7 +106,9 @@ export async function readBalance(db: DBAdapter, userId: string, config: WalletC
   const now = config.now();
   // Check for overdue holds first. A concurrent release can only make the subsequent wallet read newer.
   if (!(await db.findOne({ model: "billingUsage", where: overdue(userId, now) }))) {
-    return (await storedBalance(db, userId, now)) ?? balance(await openingBalance(db, userId, config), now);
+    const stored = await storedBalance(db, userId, now);
+    if (stored) return stored;
+    if (!config.initialCredits) return balance(await openingBalance(db, userId, config), now);
   }
   return walletTransaction(db, (tx) => withWallet(tx, userId, config, balance));
 }
@@ -115,7 +139,7 @@ export async function walletTransaction<T>(db: DBAdapter, run: (tx: Tx) => Promi
       !("code" in error) ||
       error.code !== "23505" ||
       !("table" in error) ||
-      error.table !== "billingWallets"
+      (error.table !== "billingWallets" && error.table !== "billingWelcomeCredits")
     )
       throw error;
     return db.transaction(run);

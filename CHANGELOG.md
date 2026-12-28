@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0
+
+- **Billing 0.3.0** accepts verified Apple sandbox subscriptions in production for access only. Test purchases cannot fund credits or displace an active live subscription.
+- With `initialCredits`, run Better Auth migrations to add `billingWelcomeCredits`. The opening allowance is granted once per identity and replaced by the first paid period.
+- Device licenses use server-side registration. License codes and signing keys have been removed.
+- **Connector 0.3.3** includes the opening allowance in credit balances.
+
 ## 0.4.1
 
 - **Connector 0.3.2** retries automatically if the app starts before its key is registered. No restart is required.

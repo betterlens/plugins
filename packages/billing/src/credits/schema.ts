@@ -53,6 +53,13 @@ const units = {
   transform: { output: (v: unknown) => amount(Number(v), true) },
 } as const;
 
+// No user foreign key. A claimed allowance survives account deletion.
+export const welcomeSchema = {
+  billingWelcomeCredits: {
+    fields: { identityHash: { type: "string", required: true, unique: true } },
+  },
+} as const;
+
 export const schema = {
   billingWallets: {
     fields: {

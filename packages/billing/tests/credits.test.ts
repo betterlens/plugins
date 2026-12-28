@@ -278,3 +278,22 @@ test("a partial refund applies once regardless of which reservation finishes fir
     expect((await wallet.refund(id, { ...refund, refundAmount: 0, adjustedAt: 2 })).available).toBe(50);
   }
 });
+
+test("the same social identity cannot reclaim welcome credits after deletion", async () => {
+  const plugin = createBilling({ credits: { initialCredits: 500 } });
+  const { adapter, user } = await setup([plugin]);
+  async function register(email: string) {
+    const { id } = await user(email);
+    await adapter.create({
+      model: "account",
+      data: { userId: id, providerId: "google", accountId: "same-subject", createdAt: new Date(), updatedAt: new Date() },
+    });
+    return id;
+  }
+  const id = await register("first@example.org");
+  expect((await plugin.credits.balance(id)).available).toBe(500);
+  await adapter.delete({ model: "user", where: [{ field: "id", value: id }] });
+  const next = await register("second@example.org");
+  expect((await plugin.credits.balance(next)).available).toBe(0);
+  expect(await adapter.count({ model: "billingWelcomeCredits" })).toBe(1);
+});

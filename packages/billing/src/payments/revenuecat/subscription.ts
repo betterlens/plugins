@@ -106,6 +106,8 @@ export async function subscriber<P extends string>(
   options: RevenueCatOptions<P>,
   appUserId: string,
   purchase?: Purchase,
+  protectLive = false,
+  testEvent = false,
 ): Promise<PlanSnapshot<P> | null> {
   const result = await (options.fetch ?? fetch)(
     "https://api.revenuecat.com/v1/subscribers/" + encodeURIComponent(appUserId),
@@ -127,17 +129,24 @@ export async function subscriber<P extends string>(
   // The v1 response keys subscriptions by product, with the base plan in a separate field.
   const product = access.product_identifier;
   const current = period.parse(subscriber.subscriptions[product]);
-  if (current.is_sandbox !== (options.environment === "SANDBOX"))
-    throw new Error("Unexpected RevenueCat environment");
+  if (testEvent && !current.is_sandbox) return { defer: true };
+  const environment = current.is_sandbox ? "SANDBOX" : "PRODUCTION";
+  const testAccess = environment !== options.environment;
+  if (testAccess) {
+    if (!current.is_sandbox || current.store !== "app_store") throw new Error("Unexpected RevenueCat environment");
+    if (expected) return { defer: true, pending, retry: true };
+    if (protectLive) return { defer: true };
+    if (current.refunded_at) return null;
+  }
   if (current.ownership_type === "FAMILY_SHARED") return null;
-  const id = transactionId(options.environment, current.store, current.store_transaction_id);
+  const id = transactionId(environment, current.store, current.store_transaction_id);
   const source = platform(current.store);
   const basePlan = access.product_plan_identifier ?? current.product_plan_identifier;
   const plan = productPlan(products, current.store, product, basePlan);
   // A second purchase can already be verified while the entitlement still names the first.
   const other = otherPurchase(subscriber.subscriptions, product, products, now, current.is_sandbox);
   const matchesOther =
-    other && purchase?.id === transactionId(options.environment, other.store, other.store_transaction_id);
+    other && purchase?.id === transactionId(environment, other.store, other.store_transaction_id);
   const newer = purchase?.starts && current.purchase_date && +current.purchase_date > purchase.starts;
   if (expected && id !== purchase.id && !newer && !matchesOther) return { defer: true, pending, retry: true };
   if (current.purchase_date && +current.purchase_date > now && !current.refunded_at)
@@ -170,6 +179,7 @@ export async function subscriber<P extends string>(
     conflict: other && platform(other.store),
     pending: matchesOther ? pending : undefined,
   };
+  if (testAccess) return subscription;
   if (current.period_type === "trial" || current.period_type === "promotional" || current.price?.amount === 0)
     return subscription;
 

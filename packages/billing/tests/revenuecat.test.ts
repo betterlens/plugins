@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { billing as createBilling } from "../src/index.js";
 import { clock, setup, token } from "../../../tests/helpers.js";
 
-async function fixture(initialCredits = 0) {
+async function fixture(initialCredits = 0, environment: "SANDBOX" | "PRODUCTION" = "SANDBOX") {
   const time = clock();
   const config = {
     subscriptions: {
@@ -39,7 +39,7 @@ async function fixture(initialCredits = 0) {
         apiKey: "local_test",
         webhookToken: token,
         userPrefix: "demo:",
-        environment: "SANDBOX",
+        environment,
         fetch: async (url, init) => {
           calls++;
           const base = "https://api.revenuecat.com/v1/subscribers/demo%3A";
@@ -741,4 +741,25 @@ test("the first paid period replaces the opening allowance, even with an outstan
   expect((await send("INITIAL_PURCHASE")).status).toBe(200);
   await wallet.settle(id, hold, 3);
   expect(await balance()).toMatchObject({ available: 100, permanentCredits: 0 });
+});
+
+test("TestFlight unlocks the account without funding a wallet or replacing a live purchase", async () => {
+  const { current, send, plan, balance, jwtPlan, provider, id } = await fixture(10, "PRODUCTION");
+  const event = { store: "APP_STORE", product_id: "monthly", transaction_id: "one", price: 4.99 };
+  expect((await send("INITIAL_PURCHASE", event)).status).toBe(200);
+  expect(await jwtPlan()).toBe("pro");
+  await send("NON_RENEWING_PURCHASE", { ...event, product_id: "pack" });
+  expect(await balance()).toMatchObject({ available: 10 });
+  current.refunded_at = new Date().toISOString();
+  await send("CANCELLATION", event);
+  expect(await plan()).toBe("free");
+  current.refunded_at = null;
+  current.is_sandbox = false;
+  await provider.refresh(id);
+  current.is_sandbox = true;
+  current.refunded_at = new Date().toISOString();
+  await provider.refresh(id);
+  await send("EXPIRATION", event);
+  expect(await plan()).toBe("pro");
+  expect(await balance()).toMatchObject({ available: 100 });
 });

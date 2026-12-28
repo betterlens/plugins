@@ -37,7 +37,8 @@ type Event = z.output<typeof payload>["event"];
  */
 export function webhook<P extends string>(
   options: RevenueCatOptions<P>,
-  read: (userId: string, purchase?: Purchase) => Promise<PlanSnapshot<P> | null>,
+  lookup: (userId: string, purchase?: Purchase, testEvent?: boolean) =>
+    (currentId: string | null, active: boolean) => Promise<PlanSnapshot<P> | null>,
 ) {
   checkToken(options.webhookToken);
   const { subscriptions, wallet, userPrefix = "" } = options;
@@ -52,12 +53,12 @@ export function webhook<P extends string>(
     return [...users];
   }
 
-  async function transfer(event: Event) {
+  async function transfer(event: Event, testEvent: boolean) {
     if (!subscriptions) return;
     if (!event.transferred_from || !event.transferred_to) throw new APIError("BAD_REQUEST");
     for (const id of localIds([...event.transferred_from, ...event.transferred_to])) {
       try {
-        await subscriptions.sync(id, "revenuecat", () => read(id));
+        await subscriptions.sync(id, "revenuecat", lookup(id, undefined, testEvent));
       } catch (error) {
         // A transfer can include aliases of deleted users.
         if (!(error instanceof CreditError && error.code === "UNKNOWN_USER")) throw error;
@@ -65,9 +66,10 @@ export function webhook<P extends string>(
     }
   }
 
-  async function handle(userId: string, event: Event) {
+  async function handle(userId: string, event: Event, testEvent: boolean) {
     const product = event.product_id;
     const pack = product && event.store ? topUps[storeKey(event.store, product)] : undefined;
+    if (testEvent && pack) return;
     const plan = product && event.store ? productPlan(products, event.store, product) : undefined;
     const price = event.price ?? event.price_in_purchased_currency;
     const reference =
@@ -75,13 +77,13 @@ export function webhook<P extends string>(
         ? transactionId(options.environment, event.store, event.transaction_id)
         : undefined;
     const sync = (purchase?: Purchase) =>
-      subscriptions?.sync(userId, "revenuecat", () => read(userId, purchase));
+      subscriptions?.sync(userId, "revenuecat", lookup(userId, purchase, testEvent));
 
     switch (event.type) {
       // Paid subscriptions can fund the matching period. The subscriber determines access.
       case "INITIAL_PURCHASE":
       case "RENEWAL":
-        if (!reference || !price || price < 0 || event.is_family_share || (product && !plan)) return sync();
+        if (testEvent || !reference || !price || price < 0 || event.is_family_share || (product && !plan)) return sync();
         return sync({
           id: reference,
           mapped: !!plan,
@@ -110,7 +112,7 @@ export function webhook<P extends string>(
       case "REFUND_REVERSED": {
         const reversed = event.type === "REFUND_REVERSED";
         const refunded = event.cancel_reason === "CUSTOMER_SUPPORT" || (price ?? 0) < 0;
-        if (!wallet || (!refunded && !reversed)) return sync();
+        if (testEvent || !wallet || (!refunded && !reversed)) return sync();
         if (!reference || !event.event_timestamp_ms) throw new APIError("BAD_REQUEST");
         const refund = {
           reference,
@@ -120,7 +122,7 @@ export function webhook<P extends string>(
           existingOnly: !pack && !(plan && !!subscriptions?.hasCredits(plan)),
         };
         if (pack || !subscriptions) return wallet.refundReceipt(userId, refund);
-        return subscriptions.sync(userId, "revenuecat", () => read(userId), { refund });
+        return subscriptions.sync(userId, "revenuecat", lookup(userId), { refund });
       }
 
       case "EXPIRATION":
@@ -140,17 +142,18 @@ export function webhook<P extends string>(
     requireToken(ctx.headers, options.webhookToken);
     const { event } = ctx.body;
     const unscopedTransfer = event.type === "TRANSFER" && event.environment === undefined;
-    if (event.type === "TEST" || (!unscopedTransfer && event.environment !== options.environment))
+    const testEvent = options.environment === "PRODUCTION" && event.environment === "SANDBOX" && event.store === "APP_STORE";
+    if (event.type === "TEST" || (!unscopedTransfer && !testEvent && event.environment !== options.environment))
       return ctx.json({ ignored: true });
 
     try {
       if (event.type === "TRANSFER") {
-        await transfer(event);
+        await transfer(event, testEvent);
       } else {
         const ids = localIds([event.app_user_id, event.original_app_user_id, ...(event.aliases ?? [])]);
         if (!ids[0]) return ctx.json({ ignored: true });
         if (ids.length > 1) throw new APIError("CONFLICT", { message: "Ambiguous RevenueCat aliases" });
-        await handle(ids[0], event);
+        await handle(ids[0], event, testEvent);
       }
       return ctx.json({ success: true });
     } catch (error) {

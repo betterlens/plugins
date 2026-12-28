@@ -18,7 +18,7 @@ const balance = await wallet.balance(userId);
 
 Here the user started with 100 monthly credits and a 50-credit pack. The reservation already reduced `available`. Spending uses monthly credits first. `periodExpiresAt` is null when there is no active period.
 
-A balance read can release timed-out reservations and check an expired subscription. The first read of a new account returns the opening balance without creating a wallet.
+A balance read can release timed-out reservations and check an expired subscription. When initial credits are enabled, the first wallet operation records a hash of the provider and account ID, or the normalized email for password accounts. The claim survives account deletion.
 
 ## Charge a job
 

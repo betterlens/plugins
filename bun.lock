@@ -14,7 +14,7 @@
     },
     "packages/billing": {
       "name": "@betterlens/billing",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "bin": {
         "billing-verify": "./dist/verify.js",
       },
@@ -35,7 +35,7 @@
     },
     "packages/connector": {
       "name": "@betterlens/connector",
-      "version": "0.1.1",
+      "version": "0.3.3",
       "dependencies": {
         "centrifuge": "^5.9.0",
         "ws": "^8.23.4",

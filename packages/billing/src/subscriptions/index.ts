@@ -148,14 +148,14 @@ export function plans<Plan extends string>(
   async function sync(
     userId: string,
     provider: Provider,
-    read: (currentId: string | null) => Promise<PlanSnapshot<Plan> | null>,
+    read: (currentId: string | null, active: boolean) => Promise<PlanSnapshot<Plan> | null>,
     event?: { checking?: boolean; refund?: PlanRefund; payment?: PaidPeriod<Plan> },
   ) {
     if (!db) throw new Error("Initialize Better Auth before syncing plans");
     const account = await ensureAccount(db, userId);
 
     // Read the provider outside the transaction. Reject a result overtaken by another sync.
-    const state = await read(account.subscriptionId ?? null);
+    const state = await read(account.subscriptionId ?? null, !!account.planExpiresAt && account.planExpiresAt > now());
     if (state && "defer" in state) {
       // An early payment is durable even if the provider needs to retry the notification.
       if (wallet && state.pending)
