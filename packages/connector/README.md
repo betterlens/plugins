@@ -110,6 +110,7 @@ The subscription list and overview count require a paid plan from the current ca
 
 - `GET /betterlens/billing/licenses` returns up to 25 licenses, grouped by owner within the page.
 - `GET /betterlens/billing/licenses?userId=USER_ID` lists one owner’s licenses across all statuses. Keep the same filter when passing `&after=NEXT` or `&before=PREVIOUS`. Use the returned cursors, which refer to license IDs.
+- `GET /betterlens/billing?userId=USER_ID` includes `usage.consumed` and `usage.requests` for the current wallet period when a wallet exists. Billing 0.4.0 and its migrations are required for credit views. Request IDs stay in the application.
 - `GET /betterlens/billing?userId=USER_ID` includes the active licenses in the account summary. If more than 100 are active, the summary returns `licenses: null`. Use the directory for all pages.
 
 The directory fetches up to 26 rows to detect the next page and looks up the owners in one batch. A customer can appear on successive pages. Device records and Stripe identifiers stay private. A license-only catalog skips billing counts on the overview.

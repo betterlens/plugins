@@ -20,6 +20,23 @@ function receipt(w: Wallet, r: Reservation, replayed: boolean, now: Date) {
   };
 }
 
+// The wallet lock serializes settlements, even when steps finish out of order.
+async function recordUsage(tx: Tx, w: Wallet, r: Reservation, consumed: number) {
+  if (!consumed || r.periodId !== w.periodId) return;
+  w.creditsConsumed += consumed;
+  const counted = r.requestId && await tx.findOne({
+    model: "billingUsage",
+    select: ["id"],
+    where: [
+      { field: "userId", value: w.userId },
+      { field: "requestId", value: r.requestId },
+      { field: "periodId", value: r.periodId },
+      { field: "consumed", operator: "gt", value: 0 },
+    ],
+  });
+  if (!counted) w.requestCount++;
+}
+
 export async function reserve(
   tx: Tx,
   w: Wallet,
@@ -28,11 +45,13 @@ export async function reserve(
   units: number,
   config: WalletConfig,
   direct: boolean,
+  requestId: string | null,
 ) {
   amount(units);
   const old = await tx.findOne<Reservation>({ model: "billingUsage", where: key(w, id) });
   if (old) {
     if (
+      old.requestId !== requestId ||
       old.periodReserved + old.permanentReserved !== units ||
       (direct && (old.status !== "settled" || old.consumed !== units))
     )
@@ -55,6 +74,7 @@ export async function reserve(
   const row: Reservation = {
     userId: w.userId,
     operationId: id,
+    requestId,
     periodId: w.periodId,
     periodReserved,
     permanentReserved,
@@ -63,6 +83,7 @@ export async function reserve(
     createdAt: now,
     expiresAt: new Date(+now + config.reservationTimeoutMs),
   };
+  if (direct) await recordUsage(tx, w, row, units);
   await tx.create({ model: "billingUsage", data: row });
   return receipt(w, row, false, now);
 }
@@ -88,6 +109,7 @@ export async function finish(tx: Tx, w: Wallet, now: Date, id: string, actual: n
     w.periodCredits -= fromPeriod;
     w.permanentCredits -= excess - fromPeriod;
   }
+  await recordUsage(tx, w, r, consumed);
   await tx.update({ model: "billingUsage", where, update: { status, consumed } });
   return receipt(w, { ...r, status, consumed }, false, now);
 }

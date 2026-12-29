@@ -744,12 +744,15 @@ test("the first paid period replaces the opening allowance, even with an outstan
 });
 
 test("TestFlight unlocks the account without funding a wallet or replacing a live purchase", async () => {
-  const { current, send, plan, balance, jwtPlan, provider, id } = await fixture(10, "PRODUCTION");
+  const { current, send, plan, balance, jwtPlan, provider, id, wallet, time, adapter } = await fixture(10, "PRODUCTION");
+  const usage = () => adapter.findOne({ model: "billingWallets", where: [{ field: "userId", value: id }] });
+  await wallet.consume(id, time.operationId(), 3);
   const event = { store: "APP_STORE", product_id: "monthly", transaction_id: "one", price: 4.99 };
   expect((await send("INITIAL_PURCHASE", event)).status).toBe(200);
   expect(await jwtPlan()).toBe("pro");
   await send("NON_RENEWING_PURCHASE", { ...event, product_id: "pack" });
-  expect(await balance()).toMatchObject({ available: 10 });
+  expect(await balance()).toMatchObject({ available: 7 });
+  expect(await usage()).toMatchObject({ creditsConsumed: 3, requestCount: 1 });
   current.refunded_at = new Date().toISOString();
   await send("CANCELLATION", event);
   expect(await plan()).toBe("free");
@@ -762,4 +765,5 @@ test("TestFlight unlocks the account without funding a wallet or replacing a liv
   await send("EXPIRATION", event);
   expect(await plan()).toBe("pro");
   expect(await balance()).toMatchObject({ available: 100 });
+  expect(await usage()).toMatchObject({ creditsConsumed: 0, requestCount: 0 });
 });

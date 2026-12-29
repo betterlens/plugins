@@ -89,6 +89,8 @@ async function openingBalance(db: Tx, userId: string, config: WalletConfig): Pro
     permanentCredits: config.recurring ? 0 : opening,
     periodCredits: config.recurring ? opening : 0,
     reservedCredits: 0,
+    creditsConsumed: 0,
+    requestCount: 0,
   };
 }
 
@@ -170,16 +172,23 @@ export async function withWallet<T>(
       { field: "createdAt", operator: "lte", value: new Date(+now - config.idempotencyMs) },
     ],
   });
+  const previousPeriod = w.periodId;
   const result = await action(w, now);
-  const { periodId, periodExpiresAt, periodCredits, permanentCredits, reservedCredits } = w;
+  if (previousPeriod !== w.periodId) {
+    w.creditsConsumed = 0;
+    w.requestCount = 0;
+  }
+  const { periodId, periodExpiresAt, periodCredits, permanentCredits, reservedCredits, creditsConsumed, requestCount } = w;
   balance(w, now);
   signedAmount(periodCredits);
   signedAmount(permanentCredits);
   amount(reservedCredits, true);
+  amount(creditsConsumed, true);
+  amount(requestCount, true);
   await tx.update({
     model: "billingWallets",
     where,
-    update: { periodId, periodExpiresAt, periodCredits, permanentCredits, reservedCredits },
+    update: { periodId, periodExpiresAt, periodCredits, permanentCredits, reservedCredits, creditsConsumed, requestCount },
   });
   return result;
 }

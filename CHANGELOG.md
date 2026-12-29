@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.0
+
+- **Billing 0.4.0** counts credits used and billed requests per wallet period. Pass the same `requestId` for operations belonging to one request. Run Better Auth migrations before serving traffic. Counters start at zero on upgrade.
+- **Connector 0.4.0** includes these totals in the user billing profile. Use Billing 0.4.0 for projects with credits.
+
 ## 0.5.0
 
 - **Billing 0.3.0** accepts verified Apple sandbox subscriptions in production for access only. Test purchases cannot fund credits or displace an active live subscription.

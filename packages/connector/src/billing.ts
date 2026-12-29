@@ -32,7 +32,10 @@ const accounts = {
 };
 const wallets = {
   model: "billingWallets",
-  select: ["userId", "periodId", "periodCredits", "permanentCredits", "reservedCredits", "periodExpiresAt"],
+  select: [
+    "userId", "periodId", "periodCredits", "permanentCredits", "reservedCredits", "periodExpiresAt",
+    "creditsConsumed", "requestCount",
+  ],
 };
 
 function plan(account?: Plan) {
@@ -72,7 +75,9 @@ export async function billingSnapshot(db: Reader, views?: BillingViews, id?: str
         where,
       })
     : null;
-  const wallet = views.credits && (await db.findOne<Wallet>({ ...wallets, where }));
+  const wallet = views.credits && await db.findOne<Wallet & { creditsConsumed: number; requestCount: number }>({
+    ...wallets, where,
+  });
   const active =
     views.licenses &&
     (await db.findMany<Pick<License, "license" | "expiresAt">>({
@@ -85,6 +90,7 @@ export async function billingSnapshot(db: Reader, views?: BillingViews, id?: str
     ...plan(views.subscription?.project(account)),
     conflict: account?.subscriptionConflict ?? null,
     credits: wallet && views.credits ? credits(views.credits(wallet)) : null,
+    usage: wallet ? { consumed: wallet.creditsConsumed, requests: wallet.requestCount } : undefined,
     licenses:
       active && active.length <= profileLimit
         ? active.map(({ license, expiresAt }) => ({ license, expiresAt }))

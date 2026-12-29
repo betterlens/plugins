@@ -315,11 +315,30 @@ test("billing can be disabled and reads never create a wallet or release an expi
     });
     expect(await (await read()).json()).toMatchObject({
       credits: { period: 0, permanent: 5, reserved: 5, available: 5 },
+      usage: { consumed: 0, requests: 0 },
     });
     expect(
       await adapter.count({ model: "billingUsage", where: [{ field: "status", value: "pending" }] }),
     ).toBe(1);
   }
+});
+
+test("the billing profile shares only aggregate usage for the current period", async () => {
+  const bill = billing({ credits: { initialCredits: 10, serviceToken: token } });
+  const lens = connector({ transport: "http", apiKey: key });
+  const { user, request } = await setup([lens, bill]);
+  const { id } = await user();
+  const auth = { authorization: "Bearer " + token };
+  const group = { ...auth, "X-BetterLens-Request-Id": crypto.randomUUID() };
+  const op = () => ({ userId: id, operationId: Bun.randomUUIDv7() });
+  const hold = op();
+  expect((await request("/credits/reserve", { ...hold, amount: 5 }, group)).ok).toBe(true);
+  expect((await request("/credits/settle", { ...hold, actual: 2 }, auth)).ok).toBe(true);
+  expect((await request("/credits/consume", { ...op(), amount: 3 }, group)).ok).toBe(true);
+  expect((await request("/credits/consume", { ...op(), amount: 2 }, auth)).ok).toBe(true);
+  const profile = await (await request(base + "billing?userId=" + id, undefined, headers)).json();
+  expect(profile.usage).toEqual({ consumed: 7, requests: 2 });
+  expect(profile.credits.available).toBe(3);
 });
 
 test("mobile-only billing exposes stored plans without a Stripe column, wallet, or provider call", async () => {

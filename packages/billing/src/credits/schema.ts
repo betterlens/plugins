@@ -67,6 +67,8 @@ export const schema = {
       permanentCredits: balanceUnits,
       periodCredits: balanceUnits,
       reservedCredits: units,
+      creditsConsumed: { ...units, defaultValue: 0 },
+      requestCount: { ...units, defaultValue: 0 },
       periodId: { type: "string", required: false },
       periodExpiresAt: { type: "date", required: false },
       touchedAt: { type: "date", required: true },
@@ -76,6 +78,7 @@ export const schema = {
     fields: {
       userId: owner,
       operationId: { type: "string", required: true },
+      requestId: { type: "string", required: false },
       periodId: { type: "string", required: false },
       periodReserved: units,
       permanentReserved: units,
@@ -87,6 +90,7 @@ export const schema = {
     indexes: [
       { fields: ["userId", "operationId"], unique: true },
       { fields: ["userId", "status", "expiresAt"] },
+      { fields: ["userId", "requestId"] },
     ],
   },
   billingCreditPayments: {
@@ -118,6 +122,8 @@ export interface Wallet {
   periodCredits: number;
   permanentCredits: number;
   reservedCredits: number;
+  creditsConsumed: number;
+  requestCount: number;
   periodId: string | null;
   periodExpiresAt: Date | null;
 }
@@ -125,6 +131,7 @@ export interface Wallet {
 export interface Reservation {
   userId: string;
   operationId: string;
+  requestId: string | null;
   periodId: string | null;
   periodReserved: number;
   permanentReserved: number;

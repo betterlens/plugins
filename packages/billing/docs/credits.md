@@ -53,6 +53,12 @@ Wallet writes clean up completed usage receipts after the retry window measured 
 
 To allow two days of retries, set `credits: { idempotencyHours: 48 }`. Keep the original deadline for jobs already in progress. Increasing the window can make a previously deleted operation ID eligible again.
 
+## Usage per period
+
+Each positive debit counts once. For a request with several billed steps, pass a shared `requestId` as the fourth argument to `reserve` or `consume`. Each step still needs its own UUIDv7 operation ID. The wallet adds all settled costs and counts one request per group within the receipt retention window. Zero-cost steps, holds and releases do not count.
+
+The counters start at zero, survive receipt cleanup and reset when the wallet changes period. A late settlement for an earlier period leaves the new totals unchanged. Wallets without a paid period accumulate usage until the first paid period starts.
+
 ## Payments and refunds
 
 - A verified first payment or renewal replaces the monthly allowance once. A payment received early waits for its period. Trials, free months and prorations grant no credits. A paid introductory month qualifies.
@@ -81,6 +87,8 @@ Set `credits.serviceToken` on the server to enable the POST routes. Use a separa
 | POST `/credits/reserve` or `/credits/consume` | `userId`, `operationId`, `amount` |
 | POST `/credits/settle` | `userId`, `operationId`, `actual` |
 | POST `/credits/release` | `userId`, `operationId` |
+
+For a request with multiple steps, send the same `X-BetterLens-Request-Id` header on each reserve or consume call. Use an opaque identifier of up to 256 characters.
 
 `await wallet.packStats(userId, { days: 30 })` counts gross purchases. Two 50-credit packs count as `{ packs: 2, credits: 100 }` even after a refund. Your app decides whether to limit purchases.
 

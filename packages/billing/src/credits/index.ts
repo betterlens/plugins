@@ -64,18 +64,21 @@ export function credits(options: CreditOptions = {}, recurring = false) {
   }
 
   // Provider I/O is only needed before a new spend or balance read, never under a wallet lock.
-  async function spend(userId: string, id: string, units: number, direct: boolean) {
+  async function spend(userId: string, id: string, units: number, direct: boolean, requestId?: string) {
     const key = operationId.parse(id);
+    const group = requestId === undefined ? null : identifier(requestId);
     await config.refreshExpired?.(userId);
-    return use(userId, (tx, w, now) => reserve(tx, w, now, key, units, config, direct));
+    return use(userId, (tx, w, now) => reserve(tx, w, now, key, units, config, direct, group));
   }
   const commands = {
     async balance(userId: string) {
       await config.refreshExpired?.(userId);
       return readBalance(database(), userId, config);
     },
-    reserve: (userId: string, id: string, units: number) => spend(userId, id, units, false),
-    consume: (userId: string, id: string, units: number) => spend(userId, id, units, true),
+    reserve: (userId: string, id: string, units: number, requestId?: string) =>
+      spend(userId, id, units, false, requestId),
+    consume: (userId: string, id: string, units: number, requestId?: string) =>
+      spend(userId, id, units, true, requestId),
     settle: (userId: string, id: string, actual: number) => complete(userId, id, amount(actual, true)),
     release: (userId: string, id: string) => complete(userId, id, null),
     async packStats(userId: string, { days }: { days: number }) {

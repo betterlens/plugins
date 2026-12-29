@@ -7,8 +7,8 @@ import { checkToken, requireToken } from "../token.js";
 interface Commands {
   packStats(userId: string, range: { days: number }): Promise<{ packs: number; credits: number }>;
   balance(userId: string): Promise<CreditBalance>;
-  reserve(userId: string, id: string, units: number): Promise<CreditReceipt>;
-  consume(userId: string, id: string, units: number): Promise<CreditReceipt>;
+  reserve(userId: string, id: string, units: number, requestId?: string): Promise<CreditReceipt>;
+  consume(userId: string, id: string, units: number, requestId?: string): Promise<CreditReceipt>;
   settle(userId: string, id: string, actual: number): Promise<CreditReceipt>;
   release(userId: string, id: string): Promise<CreditReceipt>;
 }
@@ -20,6 +20,13 @@ const id = z
   .refine((v) => v.trim() === v && !v.includes("\0"));
 const operation = z.strictObject({ userId: id, operationId });
 const debit = operation.extend({ amount: z.int().positive() });
+
+function requestId(headers?: Headers) {
+  const value = headers?.get("X-BetterLens-Request-Id");
+  if (value == null) return;
+  if (!id.safeParse(value).success) throw new APIError("BAD_REQUEST");
+  return value;
+}
 
 async function run<T>(call: () => Promise<T>) {
   try {
@@ -38,11 +45,11 @@ export function endpoints(commands: Commands, token?: string) {
   const post = <P extends string, T extends z.ZodObject, R extends object>(
     path: P,
     body: T,
-    call: (input: z.output<T>) => Promise<R>,
+    call: (input: z.output<T>, headers?: Headers) => Promise<R>,
   ) =>
     createAuthEndpoint(path, { method: "POST", body }, async (ctx) => {
       requireToken(ctx.headers, token);
-      return ctx.json(await run(() => call(ctx.body as z.output<T>)));
+      return ctx.json(await run(() => call(ctx.body as z.output<T>, ctx.headers)));
     });
   return {
     getCreditBalance: createAuthEndpoint(
@@ -53,11 +60,11 @@ export function endpoints(commands: Commands, token?: string) {
     packStats: post("/credits/pack-stats", z.strictObject({ userId: id, days: z.int().positive() }), (b) =>
       commands.packStats(b.userId, { days: b.days }),
     ),
-    reserveCredits: post("/credits/reserve", debit, (b) =>
-      commands.reserve(b.userId, b.operationId, b.amount),
+    reserveCredits: post("/credits/reserve", debit, (b, headers) =>
+      commands.reserve(b.userId, b.operationId, b.amount, requestId(headers)),
     ),
-    consumeCredits: post("/credits/consume", debit, (b) =>
-      commands.consume(b.userId, b.operationId, b.amount),
+    consumeCredits: post("/credits/consume", debit, (b, headers) =>
+      commands.consume(b.userId, b.operationId, b.amount, requestId(headers)),
     ),
     settleCredits: post("/credits/settle", operation.extend({ actual: z.int().nonnegative() }), (b) =>
       commands.settle(b.userId, b.operationId, b.actual),

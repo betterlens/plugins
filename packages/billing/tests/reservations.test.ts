@@ -140,6 +140,51 @@ test("expired holds release on demand, refuse late settlement and prune receipts
   expect(await adapter.count({ model: "billingUsage" })).toBe(0);
 });
 
+/* Current period usage */
+
+test("only positive debits count, grouped per request even when settled concurrently", async () => {
+  const { wallet, id, time, adapter } = await fixture();
+  const usage = () => adapter.findOne({ model: "billingWallets", where: [{ field: "userId", value: id }] });
+  const a = time.operationId(), b = time.operationId(), empty = time.operationId(), cancelled = time.operationId();
+  await wallet.reserve(id, a, 2, "reply");
+  await wallet.reserve(id, b, 2, "reply");
+  await wallet.reserve(id, empty, 1, "reply");
+  await wallet.reserve(id, cancelled, 1);
+  await wallet.settle(id, empty, 0);
+  await wallet.release(id, cancelled);
+  expect(await usage()).toMatchObject({ creditsConsumed: 0, requestCount: 0 });
+  await expect(wallet.reserve(id, a, 2, "other")).rejects.toThrow("CONFLICT");
+  await Promise.all([wallet.settle(id, b, 1), wallet.settle(id, a, 3)]);
+  await wallet.settle(id, b, 1);
+  await wallet.consume(id, time.operationId(), 1, "reply");
+  const direct = time.operationId();
+  await wallet.consume(id, direct, 1);
+  await wallet.consume(id, direct, 1);
+  expect(await usage()).toMatchObject({ creditsConsumed: 6, requestCount: 2 });
+  time.advance(24 * 3_600_000);
+  await wallet.consume(id, time.operationId(), 1);
+  expect(await adapter.count({ model: "billingUsage" })).toBe(1);
+  expect(await usage()).toMatchObject({ creditsConsumed: 7, requestCount: 3 });
+});
+
+test("renewal resets usage once and late settlements stay out of the new period", async () => {
+  const { wallet, id, time, adapter } = await fixture();
+  const usage = () => adapter.findOne({ model: "billingWallets", where: [{ field: "userId", value: id }] });
+  const period = { id: "month", amount: 10, expiresAt: new Date(+time.now() + 5000) };
+  await wallet.consume(id, time.operationId(), 3, "message");
+  const hold = time.operationId();
+  await wallet.reserve(id, hold, 2);
+  await wallet.renew(id, period);
+  await wallet.settle(id, hold, 2);
+  expect(await usage()).toMatchObject({ creditsConsumed: 0, requestCount: 0 });
+  await wallet.consume(id, time.operationId(), 4, "message");
+  await wallet.consume(id, time.operationId(), 2, "message");
+  await wallet.renew(id, period);
+  expect(await usage()).toMatchObject({ creditsConsumed: 6, requestCount: 1 });
+  await wallet.renew(id, { ...period, id: "next", expiresAt: new Date(+time.now() + 10000) });
+  expect(await usage()).toMatchObject({ creditsConsumed: 0, requestCount: 0 });
+});
+
 /* Operation IDs and receipt retention */
 
 test("all wallet commands require UUIDv7 and treat both letter cases as the same operation", async () => {
