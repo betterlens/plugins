@@ -108,7 +108,7 @@ Send signed events to `POST /api/auth/stripe/webhook`. Configure the events for 
 | Subscriptions and licenses | `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `customer.subscription.paused`, `customer.subscription.resumed` | Read the customer's current subscriptions, including when a notification concerns an older one. |
 | Checkout | `checkout.session.completed`, `checkout.session.async_payment_succeeded` | Refresh the plan or license, or grant a paid pack once per session. |
 | Subscription and license reservations | `checkout.session.expired`, `checkout.session.async_payment_failed` | Release the matching reservation. |
-| Monthly credits and licenses | `invoice.paid` | Match a paid period to the subscription and refresh its allowance or license. |
+| Monthly credits and licenses | `invoice.paid` | Apply a paid cycle, a positive upgrade proration on a subscription update, or a license payment. |
 | Refunds and reversals | `charge.refunded`, `refund.updated`, `refund.failed` | Adjust the original credit payment or recheck the current license invoice. |
 
 Monthly credits and device licenses require [invoice parent details](https://docs.stripe.com/changelog/basil/2025-03-31/adds-new-parent-field-to-invoicing-objects) and [line pricing](https://docs.stripe.com/changelog/basil/2025-03-31/invoice-pricing-configurations) from API version `2025-03-31.basil` or later. A paid subscription invoice missing these details returns HTTP 503. Check the endpoint version and confirm the plugin receives a corrected invoice. Repeated deliveries grant credits once.
@@ -119,22 +119,35 @@ Send events to `POST /api/auth/revenuecat/webhook` with `Authorization: Bearer <
 
 | Events | Effect |
 | --- | --- |
-| `INITIAL_PURCHASE`, `RENEWAL` | Refresh access. A positive price on the current transaction or its matching payment confirms funding. Early payments wait for their period. |
+| `INITIAL_PURCHASE`, `RENEWAL` | Refresh access. A positive price on the current transaction or its matching payment confirms funding. Confirmed renewals apply immediately, including early deliveries. |
 | `EXPIRATION`, `BILLING_ISSUE`, `PRODUCT_CHANGE`, `UNCANCELLATION`, `SUBSCRIPTION_PAUSED`, `SUBSCRIPTION_EXTENDED`, `TEMPORARY_ENTITLEMENT_GRANT` | Refresh the entitlement. Access uses the earlier entitlement or subscription expiry, extended by grace when applicable. |
 | `NON_RENEWING_PURCHASE` | Credit paid packs. Free packs are ignored. An unknown price requires payment confirmation and redelivery. |
 | `CANCELLATION`, `REFUND_REVERSED` | Ordinary cancellation refreshes access. A customer support cancellation, negative price or subscriber refund timestamp indicates a full refund. Billing does not infer a partial amount. |
 | `TRANSFER` | Refresh both accounts independently. |
 
+## Webhook history
+
+For Stripe and RevenueCat, run Better Auth migrations before deploying the new handlers. Each authenticated delivery creates a separate row in `billingWebhookEvents`. Search by provider and event ID to see retries. The user link is optional and clears on account deletion.
+
+- `processed` means the handler completed.
+- `ignored` covers detected duplicates, stale events and events outside the configured environment or supported flow.
+- `failed` records a processing error code. Temporary verification failures return HTTP 503 for redelivery. Authentication failures never enter this table.
+
+The log keeps selected transaction identifiers and timing fields. It excludes request headers, customer attributes and raw error messages. Logging failures do not change payment results. Each delivery removes up to 100 rows older than 90 days. Cleanup resumes with the next delivery after an idle period.
+
 ## Database
+
+**Upgrading a 0.4.0 database with credits**. Back up the database and pause billing writes. Remove the unique constraint on `billingCreditPayments.periodId` once before running Better Auth migrations. Use the [PostgreSQL](../examples/share-period-postgres.sql) or [SQLite](../examples/share-period-sqlite.sql) script with the default schema. Adapt it if you customized table names, indexes or fields. New databases skip this step. The payment `reference` stays unique.
 
 Apply Better Auth migrations with billing registered. For SQLite, run `db.exec("PRAGMA foreign_keys = ON")` on every connection before migrations or requests. Check that `PRAGMA foreign_keys` returns 1. The application owns this setting.
 
 | Table | Created for | Contents |
 | --- | --- | --- |
+| `billingWebhookEvents` | Stripe or RevenueCat | Delivery time, provider, event, result and selected fields |
 | `billingAccounts` | Subscriptions, licenses or Stripe | Plan, checkout reservation and applicable Stripe identifiers |
 | `billingWallets` | Credits | Monthly, permanent and reserved balances |
 | `billingUsage` | Credits | Reservations, consumption and releases |
-| `billingCreditPayments` | Credits | Payment receipts and refund adjustments |
+| `billingCreditPayments` | Credits | One receipt per payment reference, including its refund adjustments. Several receipts can share a period. |
 | `billingLicenses` | Licenses | One row per recurring subscription with status, expiry, encrypted code and optional device binding |
 
 Subscriptions add indexes on `billingAccounts(plan, userId)` and `billingAccounts(planExpiresAt)`. Run migrations again when enabling features that change the schema. Billing never adds columns to `user`.

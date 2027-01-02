@@ -40,11 +40,23 @@ export async function userFor(db: DBAdapter, customer?: string) {
   return { userId: account.userId, customer };
 }
 
+export interface InvoicePayment<P> {
+  id: string;
+  subscriptionId: string;
+  itemId: string;
+  reference: string;
+  paidPlan: P;
+  start: number;
+  end: number;
+  upgrade: boolean;
+}
+
 // Read the customer's current subscriptions. A notification can concern a previous subscription.
 export async function subscription<P extends string>(
   { client, catalog, now, livemode }: StripeOptions<P>,
   customer: string,
   currentId: string | null,
+  invoice?: InvoicePayment<P>,
 ): Promise<PlanSnapshot<P> | null> {
   const page = await client.subscriptions.list({ customer, limit: 100 });
   if (page.has_more) throw new Error("Too many Stripe subscriptions");
@@ -54,26 +66,60 @@ export async function subscription<P extends string>(
   const open = candidates.filter((s) => !licenseOffer(s, catalog));
   if (!open.length) return null;
 
+  if (invoice && open.some((s) => s.id === invoice.subscriptionId && s.status !== "active"))
+    return { retry: true, invoice };
+
   const active = open.filter((s) => s.status === "active" || s.status === "trialing");
   const current = open.find((s) => s.id === currentId);
   // A paused or overdue owner cannot be displaced. Never pick a winner by list order.
   if (current && !active.includes(current))
     return { blocked: "web", conflict: active.length ? "web" : undefined };
   const sub = current ?? (active.length === 1 ? active[0] : undefined);
-  if (!sub) return { blocked: "web", conflict: active.length > 1 ? "web" : undefined };
+  if (!sub)
+    return {
+      blocked: "web",
+      conflict: active.length > 1 ? "web" : undefined,
+      invoice: active.some((s) => s.id === invoice?.subscriptionId) ? invoice : undefined,
+    };
   const { item, plan } = planItem(sub, catalog.stripe.products);
   if (!validInterval(item.price.recurring, catalog.allowances[plan]))
     throw new Error("Unexpected Stripe plan interval");
-  const expiresAt = subscriptionExpiry(sub, item);
-  // A stale period deadline does not confirm the end of an open Stripe subscription.
-  if (expiresAt <= now()) return { blocked: "web", conflict: active.length > 1 ? "web" : undefined };
+  let expiresAt = subscriptionExpiry(sub, item);
+  let period = sub.status === "active" ? { id: periodId(sub.id, item.current_period_start) } : undefined;
+  if (invoice && invoice.subscriptionId === sub.id && period && invoice.end > item.current_period_start) {
+    if (invoice.itemId !== item.id) throw new Error("Stripe subscription item mismatch");
+    if (invoice.upgrade) {
+      if (
+        invoice.end !== item.current_period_end ||
+        invoice.start < item.current_period_start ||
+        invoice.paidPlan !== plan
+      )
+        throw new Error("Unconfirmed Stripe upgrade");
+      period = { ...invoice, id: period.id };
+    } else if (invoice.id === period.id) {
+      period = invoice;
+    } else if (invoice.start >= item.current_period_end) {
+      // Only a contiguous paid cycle can extend access before Stripe updates the subscription.
+      if (invoice.start !== item.current_period_end || invoice.paidPlan !== plan)
+        throw new Error("Unconfirmed Stripe renewal");
+      if (!sub.cancel_at || sub.cancel_at > invoice.start) {
+        expiresAt = new Date(Math.min(invoice.end, sub.cancel_at ?? invoice.end) * 1000);
+        period = invoice;
+      }
+    }
+  }
+  // An expired period alone cannot confirm cancellation of an open subscription.
+  const cycleEnd = sub.cancel_at ? undefined : +expiresAt;
+  const conflict = active.length > 1 ? ("web" as const) : undefined;
+  if (expiresAt <= now()) return { blocked: "web", conflict, cycleEnd };
   return {
     source: "web",
     subscriptionId: sub.id,
-    conflict: active.length > 1 ? "web" : undefined,
+    conflict,
     plan,
     expiresAt,
-    period: sub.status === "active" ? { id: periodId(sub.id, item.current_period_start) } : undefined,
+    cycleEnd,
+    period,
   };
 }
 

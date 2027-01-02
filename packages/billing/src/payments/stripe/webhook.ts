@@ -1,3 +1,4 @@
+import { trackWebhook, type Outcome } from "../events.js";
 import type { DBAdapter } from "better-auth";
 import { APIError, createAuthEndpoint } from "better-auth/api";
 import type Stripe from "stripe";
@@ -6,7 +7,11 @@ import { syncLicense } from "./licenses.js";
 import { grantInvoice, grantPurchase, syncRefund } from "./payments.js";
 import { stripeId, subscription, userFor } from "./subscription.js";
 
-async function handle<P extends string>(db: DBAdapter, options: StripeOptions<P>, event: Stripe.Event) {
+async function handle<P extends string>(
+  db: DBAdapter,
+  options: StripeOptions<P>,
+  event: Stripe.Event,
+): Promise<Outcome> {
   const { subscriptions, wallet, licenses } = options;
   switch (event.type) {
     // Access follows the customer's current subscription, including pauses and cancellations.
@@ -17,7 +22,7 @@ async function handle<P extends string>(db: DBAdapter, options: StripeOptions<P>
     case "customer.subscription.resumed": {
       const sub = event.data.object;
       if (await syncLicense(options, stripeId(sub.customer), sub.id)) return;
-      if (!subscriptions) return;
+      if (!subscriptions) return "ignored";
       const { userId, customer } = await userFor(db, stripeId(event.data.object.customer));
       return subscriptions.sync(userId, "stripe", (currentId) => subscription(options, customer, currentId));
     }
@@ -33,7 +38,7 @@ async function handle<P extends string>(db: DBAdapter, options: StripeOptions<P>
       )
         return;
       if (subscriptions && wallet) return grantInvoice(db, options, event.data.object);
-      return;
+      return "ignored";
     }
 
     case "checkout.session.expired":
@@ -50,7 +55,7 @@ async function handle<P extends string>(db: DBAdapter, options: StripeOptions<P>
           await options.checkout.closeWeb(session.id);
           return;
         }
-        if (!subscriptions) return;
+        if (!subscriptions) return "ignored";
         const { userId, customer } = await userFor(db, stripeId(event.data.object.customer));
         return subscriptions.sync(userId, "stripe", (currentId) =>
           subscription(options, customer, currentId),
@@ -68,7 +73,7 @@ async function handle<P extends string>(db: DBAdapter, options: StripeOptions<P>
       if (wallet || licenses) return syncRefund(db, options, stripeId(event.data.object.charge));
       return;
     default:
-      return;
+      return "ignored";
   }
 }
 
@@ -93,14 +98,26 @@ export function webhook<P extends string>(options: StripeOptions<P>) {
       } catch {
         throw new APIError("BAD_REQUEST", { message: "Invalid Stripe webhook" });
       }
-      if (event.livemode !== options.livemode) return ctx.json({ ignored: true });
+      const object = event.data.object;
+      const delivery = {
+        provider: "stripe" as const,
+        eventId: event.id,
+        eventType: event.type,
+        environment: event.livemode ? "PRODUCTION" : "SANDBOX",
+        customer:
+          event.livemode === options.livemode && "customer" in object ? stripeId(object.customer) : undefined,
+        payload: { objectId: "id" in object ? object.id : undefined, created: event.created },
+      };
       try {
-        await handle(ctx.context.adapter, options, event);
+        const result = await trackWebhook(ctx.context, options.now, delivery, async () => {
+          if (event.livemode !== options.livemode) return "ignored";
+          return handle(ctx.context.adapter, options, event);
+        });
+        return ctx.json(result);
       } catch (error) {
         ctx.context.logger.error("Stripe webhook failed", event.id, error);
         throw new APIError("SERVICE_UNAVAILABLE", { message: "Could not apply Stripe event" });
       }
-      return ctx.json({ success: true });
     },
   );
 }

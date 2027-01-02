@@ -31,15 +31,14 @@ export function stripe<C extends Settings>(config: StripeConfig, services: Servi
 
   async function refresh(userId: string, beforeCheckout = false) {
     const customer = await customerFor(services.database(), userId);
-    if (customer)
-      return services.subscriptions!.sync(
-        userId,
-        "stripe",
-        (currentId) => subscription(options, customer, currentId),
-        {
-          checking: beforeCheckout,
-        },
-      );
+    if (!customer) return;
+    const result = await services.subscriptions!.sync(
+      userId,
+      "stripe",
+      (currentId) => subscription(options, customer, currentId),
+      { checking: beforeCheckout },
+    );
+    return result?.verified;
   }
   return {
     refresh,

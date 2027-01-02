@@ -1,3 +1,4 @@
+import { trackWebhook, type Outcome } from "../events.js";
 import { storeKey } from "../../catalog.js";
 import { APIError, createAuthEndpoint } from "better-auth/api";
 import { z } from "zod";
@@ -8,6 +9,7 @@ import { productPlan, transactionId, type Purchase, type RevenueCatOptions } fro
 
 const payload = z.object({
   event: z.object({
+    id: z.string().optional(),
     type: z.string(),
     environment: z.string().optional(),
     app_user_id: z.string().optional(),
@@ -37,8 +39,11 @@ type Event = z.output<typeof payload>["event"];
  */
 export function webhook<P extends string>(
   options: RevenueCatOptions<P>,
-  lookup: (userId: string, purchase?: Purchase, testEvent?: boolean) =>
-    (currentId: string | null, active: boolean) => Promise<PlanSnapshot<P> | null>,
+  lookup: (
+    userId: string,
+    purchase?: Purchase,
+    testEvent?: boolean,
+  ) => (currentId: string | null, active: boolean) => Promise<PlanSnapshot<P> | null>,
 ) {
   checkToken(options.webhookToken);
   const { subscriptions, wallet, userPrefix = "" } = options;
@@ -53,10 +58,12 @@ export function webhook<P extends string>(
     return [...users];
   }
 
-  async function transfer(event: Event, testEvent: boolean) {
-    if (!subscriptions) return;
+  async function transfer(event: Event, testEvent: boolean): Promise<Outcome> {
+    if (!subscriptions) return "ignored";
     if (!event.transferred_from || !event.transferred_to) throw new APIError("BAD_REQUEST");
-    for (const id of localIds([...event.transferred_from, ...event.transferred_to])) {
+    const ids = localIds([...event.transferred_from, ...event.transferred_to]);
+    if (!ids.length) return "ignored";
+    for (const id of ids) {
       try {
         await subscriptions.sync(id, "revenuecat", lookup(id, undefined, testEvent));
       } catch (error) {
@@ -66,10 +73,10 @@ export function webhook<P extends string>(
     }
   }
 
-  async function handle(userId: string, event: Event, testEvent: boolean) {
+  async function handle(userId: string, event: Event, testEvent: boolean): Promise<Outcome> {
     const product = event.product_id;
     const pack = product && event.store ? topUps[storeKey(event.store, product)] : undefined;
-    if (testEvent && pack) return;
+    if (testEvent && pack) return "ignored";
     const plan = product && event.store ? productPlan(products, event.store, product) : undefined;
     const price = event.price ?? event.price_in_purchased_currency;
     const reference =
@@ -83,10 +90,13 @@ export function webhook<P extends string>(
       // Paid subscriptions can fund the matching period. The subscriber determines access.
       case "INITIAL_PURCHASE":
       case "RENEWAL":
-        if (testEvent || !reference || !price || price < 0 || event.is_family_share || (product && !plan)) return sync();
+        if (testEvent || !reference || !price || price < 0 || event.is_family_share || (product && !plan))
+          return sync();
         return sync({
           id: reference,
-          mapped: !!plan,
+          plan,
+          renewal: event.type === "RENEWAL",
+          store: event.store!.toLowerCase(),
           credits: !!plan && !!subscriptions?.hasCredits(plan),
           starts: event.purchased_at_ms,
           expires: event.expiration_at_ms ?? undefined,
@@ -94,17 +104,17 @@ export function webhook<P extends string>(
 
       // Packs never change subscription access.
       case "NON_RENEWING_PURCHASE": {
-        if (!pack || price === 0) return;
+        if (!pack || price === 0) return "ignored";
         const purchasedAt = event.purchased_at_ms ?? event.event_timestamp_ms;
         if (price == null) throw new Error("Unconfirmed RevenueCat pack price for " + reference);
         if (!reference || !purchasedAt || price < 0 || !Number.isSafeInteger(pack.credits * event.quantity))
           throw new APIError("BAD_REQUEST");
-        await wallet!.commands.purchase(userId, reference, pack.credits * event.quantity, {
+        const result = await wallet!.commands.purchase(userId, reference, pack.credits * event.quantity, {
           packId: pack.name,
           quantity: event.quantity,
           purchasedAt: new Date(purchasedAt),
         });
-        return;
+        return { ignored: !result.applied };
       }
 
       // Ordinary cancellation only updates access. Refunds affect the original receipt.
@@ -134,28 +144,50 @@ export function webhook<P extends string>(
       case "TEMPORARY_ENTITLEMENT_GRANT":
         return sync();
       default:
-        return;
+        return "ignored";
     }
   }
 
   return createAuthEndpoint("/revenuecat/webhook", { method: "POST", body: payload }, async (ctx) => {
     requireToken(ctx.headers, options.webhookToken);
     const { event } = ctx.body;
-    const unscopedTransfer = event.type === "TRANSFER" && event.environment === undefined;
-    const testEvent = options.environment === "PRODUCTION" && event.environment === "SANDBOX" && event.store === "APP_STORE";
-    if (event.type === "TEST" || (!unscopedTransfer && !testEvent && event.environment !== options.environment))
-      return ctx.json({ ignored: true });
-
+    const transferEvent = event.type === "TRANSFER";
+    const testEvent =
+      options.environment === "PRODUCTION" && event.environment === "SANDBOX" && event.store === "APP_STORE";
+    const accepted =
+      event.type !== "TEST" &&
+      (event.environment === options.environment ||
+        (transferEvent && event.environment === undefined) ||
+        testEvent);
+    const ids =
+      accepted && !transferEvent
+        ? localIds([event.app_user_id, event.original_app_user_id, ...(event.aliases ?? [])])
+        : [];
+    const delivery = {
+      provider: "revenuecat" as const,
+      eventId: event.id,
+      eventType: event.type,
+      environment: event.environment,
+      payload: {
+        store: event.store,
+        product_id: event.product_id,
+        transaction_id: event.transaction_id ?? undefined,
+        purchased_at_ms: event.purchased_at_ms,
+        expiration_at_ms: event.expiration_at_ms ?? undefined,
+        event_timestamp_ms: event.event_timestamp_ms,
+        cancel_reason: event.cancel_reason ?? undefined,
+      },
+      userId: ids.length === 1 ? ids[0] : undefined,
+    };
     try {
-      if (event.type === "TRANSFER") {
-        await transfer(event, testEvent);
-      } else {
-        const ids = localIds([event.app_user_id, event.original_app_user_id, ...(event.aliases ?? [])]);
-        if (!ids[0]) return ctx.json({ ignored: true });
+      const result = await trackWebhook(ctx.context, options.now, delivery, async () => {
+        if (!accepted) return "ignored";
+        if (transferEvent) return transfer(event, testEvent);
+        if (!ids[0]) return "ignored";
         if (ids.length > 1) throw new APIError("CONFLICT", { message: "Ambiguous RevenueCat aliases" });
-        await handle(ids[0], event, testEvent);
-      }
-      return ctx.json({ success: true });
+        return handle(ids[0], event, testEvent);
+      });
+      return ctx.json(result);
     } catch (error) {
       if (error instanceof APIError) throw error;
       ctx.context.logger.error("RevenueCat sync failed", error);

@@ -14,6 +14,7 @@ export interface PaidPeriod<P extends string> {
   reference?: string;
   paidPlan?: P;
   ifClaimed?: "access-only";
+  upgrade?: boolean;
 }
 
 type PlanRefund = Refund & { existingOnly?: boolean };
@@ -27,13 +28,16 @@ interface Subscription<P extends string> {
   plan: P;
   expiresAt: Date;
   period?: PaidPeriod<P>;
+  refund?: PlanRefund;
+  cycleEnd?: number;
 }
 
 export type PlanSnapshot<P extends string> =
   | Subscription<P>
-  | { blocked: Platform; conflict?: Platform }
+  | { blocked: Platform; conflict?: Platform; invoice?: PaidPeriod<P>; cycleEnd?: number }
   | { refund: PlanRefund }
-  | { defer: true; pending?: string; retry?: boolean };
+  | { ignored: true; refund?: PlanRefund }
+  | { retry: true; pending?: string; invoice?: PaidPeriod<P> };
 
 export type PlanSync<P extends string> = ReturnType<typeof plans<P>>;
 
@@ -85,7 +89,13 @@ export function plans<Plan extends string>(
   async function verifyHandoff(userId: string, provider: Provider) {
     try {
       const state = await providers[provider]!.read(userId);
-      if (state && ("blocked" in state || "defer" in state || ("conflict" in state && state.conflict)))
+      if (
+        state &&
+        ("blocked" in state ||
+          "retry" in state ||
+          "ignored" in state ||
+          ("conflict" in state && state.conflict))
+      )
         return { failure: "ambiguous" };
       return {
         active: activeSubscription(provider, state, now()),
@@ -112,36 +122,49 @@ export function plans<Plan extends string>(
     const { updateAccess, active, pending, invoice, adjustment } = changes;
     if (!wallet || (!updateAccess && !pending && !invoice && !active?.period?.paidPlan && !adjustment))
       return;
-    await withWallet(tx, userId, wallet.config, async (w) => {
-      if (adjustment) await payment(tx, w, adjustment);
+    return withWallet(tx, userId, wallet.config, async (w) => {
+      let applied = adjustment ? await payment(tx, w, adjustment) : false;
       if (pending)
-        await payment(tx, w, {
-          reference: pending,
-          periodId: pending,
-          amount: null,
-          ifClaimed: "access-only",
-        });
+        applied =
+          (await payment(tx, w, {
+            reference: pending,
+            periodId: pending,
+            amount: null,
+            ifClaimed: "access-only",
+          })) || applied;
       // A late invoice and the verified replacement can describe different payments.
       for (const paid of [invoice, active?.period]) {
-        if (!paid?.paidPlan || paid.id === w.periodId || !hasCredits(paid.paidPlan)) continue;
-        await payment(tx, w, {
-          reference: paid.reference ?? paid.id,
-          periodId: paid.id,
-          amount: allowances[paid.paidPlan]!,
-          ifClaimed: paid.ifClaimed,
-        });
+        if (!paid?.paidPlan || !hasCredits(paid.paidPlan)) continue;
+        if (paid.upgrade && (!updateAccess || paid.id !== w.periodId)) throw new CreditError("CONFLICT");
+        if (!paid.upgrade && paid.id === w.periodId) continue;
+        applied =
+          (await payment(tx, w, {
+            reference: paid.reference ?? paid.id,
+            periodId: paid.id,
+            amount: allowances[paid.paidPlan]!,
+            ifClaimed: paid.ifClaimed,
+            upgrade: paid.upgrade,
+          })) || applied;
       }
-      if (!updateAccess) return;
+      if (!updateAccess) return applied;
       if (changes.endPeriod) {
         w.periodId = null;
         w.periodCredits = 0;
       }
       const period = active?.period && {
         id: active.period.id,
+        reference: active.period.reference,
         expiresAt: active.expiresAt,
         planUnits: allowances[active.plan],
+        // Mobile stores issue a new transaction for a change within the same paid cycle.
+        upgrade:
+          active.period.upgrade ||
+          (active.source !== "web" &&
+            !!w.periodId &&
+            active.period.id !== w.periodId &&
+            w.periodExpiresAt?.getTime() === +active.expiresAt),
       };
-      await activatePeriod(tx, w, period);
+      return (await activatePeriod(tx, w, period)) || applied;
     });
   }
 
@@ -149,20 +172,37 @@ export function plans<Plan extends string>(
     userId: string,
     provider: Provider,
     read: (currentId: string | null, active: boolean) => Promise<PlanSnapshot<Plan> | null>,
-    event?: { checking?: boolean; refund?: PlanRefund; payment?: PaidPeriod<Plan> },
+    event?: { checking?: boolean; refund?: PlanRefund },
   ) {
     if (!db) throw new Error("Initialize Better Auth before syncing plans");
     const account = await ensureAccount(db, userId);
 
     // Read the provider outside the transaction. Reject a result overtaken by another sync.
-    const state = await read(account.subscriptionId ?? null, !!account.planExpiresAt && account.planExpiresAt > now());
-    if (state && "defer" in state) {
-      // An early payment is durable even if the provider needs to retry the notification.
-      if (wallet && state.pending)
-        await walletTransaction(db, (tx) => syncCredits(tx, userId, { pending: state.pending }));
-      if (event?.refund) await wallet?.refundReceipt(userId, event.refund);
-      if (state.retry || event?.checking) throw new CreditError("CONFLICT");
-      return;
+    const state = await read(
+      account.subscriptionId ?? null,
+      !!account.planExpiresAt && account.planExpiresAt > now(),
+    );
+    if (state && "retry" in state) {
+      // Keep authenticated evidence when a lookup fails to confirm the transaction.
+      if (wallet && (state.pending || state.invoice))
+        await walletTransaction(db, (tx) => syncCredits(tx, userId, state));
+      throw new CreditError("CONFLICT");
+    }
+
+    // An earlier cycle can still be visible just after a confirmed early renewal.
+    const older =
+      state &&
+      "cycleEnd" in state &&
+      state.cycleEnd &&
+      account.planExpiresAt &&
+      account.subscriptionSource === ("blocked" in state ? state.blocked : state.source) &&
+      state.cycleEnd < +account.planExpiresAt &&
+      event?.refund?.reference !== account.subscriptionId;
+    if (state && ("ignored" in state || older)) {
+      const refund = event?.refund ?? ("refund" in state ? state.refund : undefined);
+      if (refund) await wallet?.refundReceipt(userId, refund);
+      if (event?.checking) throw new CreditError("CONFLICT");
+      return { ignored: !refund };
     }
     if (event?.checking && !state && !account.subscriptionSource && !account.subscriptionConflict) return;
 
@@ -182,7 +222,7 @@ export function plans<Plan extends string>(
         ? await receiptOwner(db, adjustment, adjustment.existingOnly ? undefined : userId)
         : null;
 
-    await walletTransaction(db, async (tx) => {
+    const applied = await walletTransaction(db, async (tx) => {
       const changed = await tx.updateMany({
         model: "billingAccounts",
         where: [...accountKey(userId), { field: "planRevision", value: account.planRevision ?? null }],
@@ -198,13 +238,13 @@ export function plans<Plan extends string>(
         },
       });
       if (changed !== 1) throw new CreditError("CONFLICT");
-      await syncCredits(tx, userId, {
+      return syncCredits(tx, userId, {
         updateAccess,
         endPeriod:
           !!verify || (!!account.subscriptionSource && !!source && account.subscriptionSource !== source),
         active,
         pending: active?.pending,
-        invoice: event?.payment,
+        invoice: inactive?.invoice,
         adjustment: owner === userId ? adjustment : undefined,
       });
     });
@@ -232,7 +272,12 @@ export function plans<Plan extends string>(
     if (adjustment && owner && owner !== userId) await wallet!.commands.refund(owner, adjustment);
     if (active) await checkout.onActivation(userId, active.source, active.conflict);
     if (inactive && event?.checking) throw existingSubscription(inactive.blocked);
-    return target;
+    const unchanged =
+      account.plan === (active?.plan ?? "free") &&
+      account.planExpiresAt?.getTime() === active?.expiresAt.getTime() &&
+      account.subscriptionId === (active?.subscriptionId ?? null) &&
+      account.subscriptionConflict === conflict;
+    return { verified: target, ignored: !applied && unchanged && !adjustment };
   }
 
   /* Subscription reads are local. Only billing operations can contact a provider. */

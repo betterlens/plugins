@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Billing 0.5.0** applies verified paid renewals immediately. A paid upgrade within a cycle adds the difference in credits. Each payment remains independently refundable. Follow the [database upgrade steps](packages/billing/docs/providers.md#database) for shared periods and the 90-day webhook log.
+
 ## 0.6.0
 
 - **Billing 0.4.0** counts credits used and billed requests per wallet period. Pass the same `requestId` for operations belonging to one request. Run Better Auth migrations before serving traffic. Counters start at zero on upgrade.

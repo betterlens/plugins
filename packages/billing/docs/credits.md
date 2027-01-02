@@ -61,7 +61,8 @@ The counters start at zero, survive receipt cleanup and reset when the wallet ch
 
 ## Payments and refunds
 
-- A verified first payment or renewal replaces the monthly allowance once. A payment received early waits for its period. Trials, free months and prorations grant no credits. A paid introductory month qualifies.
+- A verified first payment or renewal immediately replaces the monthly allowance once, even if the renewal arrives early. Unused monthly credits expire at replacement. The new allowance ends at the provider's expiry. Trials and free months grant no credits. A paid introductory month qualifies.
+- A paid upgrade within the same cycle adds the difference between the new quota and credits already granted for that cycle. Spending 100 of 100 credits and upgrading to 300 leaves 200 available. The original payment and the upgrade have separate references and share a period ID. Reservations and usage counters stay in that period.
 - A paid pack adds its size times the quantity. Duplicate payments and refunds have no further effect. A refund arriving first is applied when its payment arrives.
 - A refund debits the original balance and leaves outstanding reservations unchanged. Available credits can become negative. Partial refunds use the cumulative refunded fraction, rounded down to whole credits. A reversal restores the difference.
 - A monthly balance, including a deficit, stops counting when access to that period ends. Reconfirming the same period does not refill it. A new paid month starts with its full allowance. Permanent balances and deficits carry forward.

@@ -4,9 +4,16 @@ import { syncLicense } from "./licenses.js";
 import { amount } from "../../credits/schema.js";
 import { receiptOwner } from "../../credits/payments.js";
 import type { StripeOptions } from "./index.js";
-import { stripeId, periodId, positiveLine, subscription, userFor } from "./subscription.js";
+import {
+  stripeId,
+  periodId,
+  positiveLine,
+  subscription,
+  userFor,
+  type InvoicePayment,
+} from "./subscription.js";
 
-// The invoice proves payment. It never determines access.
+/* Prefer a full cycle over any adjustments bundled into the same invoice. */
 async function paidPeriod<P extends string>(
   { client, subscriptions, catalog }: StripeOptions<P>,
   invoice: Stripe.Invoice,
@@ -20,22 +27,42 @@ async function paidPeriod<P extends string>(
   const lines = invoice.lines.has_more
     ? client.invoices.listLineItems(invoice.id, { limit: 100 })
     : invoice.lines.data;
-  let paid;
+  let paid: InvoicePayment<P> | undefined;
+  let upgrade: InvoicePayment<P> | undefined;
   for await (const line of lines) {
     const details = line.parent?.subscription_item_details;
     if (line.parent === undefined || (line.parent?.type === "subscription_item_details" && !details))
       throw new Error("Missing Stripe invoice line parent");
-    if (!details || details.proration) continue;
+    if (!details) continue;
     const product = line.pricing?.price_details?.product;
-    if (!details.subscription_item || details.proration !== false || !product)
+    if (!details.subscription_item || typeof details.proration !== "boolean" || !product)
       throw new Error("Incomplete Stripe subscription line");
     if (details.subscription && details.subscription !== sub) throw new Error("Stripe invoice mismatch");
     const plan = catalog.stripe.products[product];
     if (!plan || !subscriptions?.hasCredits(plan) || !positiveLine(line)) continue;
-    if (paid) throw new Error("Ambiguous Stripe invoice");
-    paid = { id: periodId(sub, line.period.start), paidPlan: plan, reference: "stripe:" + invoice.id };
+    const { start, end } = line.period;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end <= start)
+      throw new Error("Invalid Stripe invoice period");
+    const purchase = {
+      id: periodId(sub, start),
+      subscriptionId: sub,
+      itemId: details.subscription_item,
+      paidPlan: plan,
+      reference: "stripe:" + invoice.id,
+      start,
+      end,
+      upgrade: details.proration,
+    };
+    if (details.proration) {
+      if (invoice.billing_reason !== "subscription_update") continue;
+      if (upgrade) throw new Error("Ambiguous Stripe upgrade");
+      upgrade = purchase;
+    } else {
+      if (paid) throw new Error("Ambiguous Stripe invoice");
+      paid = purchase;
+    }
   }
-  return paid;
+  return paid ?? upgrade;
 }
 
 export async function grantInvoice<P extends string>(
@@ -44,16 +71,22 @@ export async function grantInvoice<P extends string>(
   invoice: Stripe.Invoice,
 ) {
   const payment = await paidPeriod(options, invoice);
-  if (!payment) return;
+  if (!payment) return "ignored" as const;
   const { userId, customer } = await userFor(db, stripeId(invoice.customer));
-  await options.subscriptions!.sync(
-    userId,
-    "stripe",
-    (currentId) => subscription(options, customer, currentId),
-    {
-      payment,
-    },
-  );
+  return options.subscriptions!.sync(userId, "stripe", async (currentId) => {
+    const state = await subscription(options, customer, currentId, payment);
+    if (state || payment.end * 1000 <= +options.now()) return state;
+    // A replay after cancellation is final. A new invoice without a visible subscription must retry.
+    const settled = await db.findOne({
+      model: "billingCreditPayments",
+      where: [
+        { field: "reference", value: payment.reference },
+        { field: "userId", value: userId },
+        { field: "pending", value: false },
+      ],
+    });
+    return settled ? null : { retry: true, invoice: payment };
+  });
 }
 
 /* One verified line item determines the effect of a one-time checkout. */
@@ -84,11 +117,12 @@ export async function grantPurchase<P extends string>(
   const { userId } = await userFor(db, stripeId(session.customer));
   const reference = "stripe:" + session.id;
   const pack = options.catalog.stripe.topUps[item.product]!;
-  await options.wallet!.commands.purchase(userId, reference, item.quantity * pack.credits, {
+  const result = await options.wallet!.commands.purchase(userId, reference, item.quantity * pack.credits, {
     packId: item.name,
     quantity: item.quantity,
     purchasedAt: paidAt,
   });
+  return { ignored: !result.applied };
 }
 
 export async function syncRefund<P extends string>(

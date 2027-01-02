@@ -119,7 +119,7 @@ try {
       revenuecat:{entitlement:"paid",apiKey:"test",environment:"SANDBOX",webhookToken:"local-only-betterlens-webhook-1234"}}});
     const options={...config,plugins:[plugin] as [typeof plugin]};
     await (await getMigrations(options)).runMigrations();
-    checkTables("billingAccounts","billingWallets","billingUsage","billingCreditPayments");
+    checkTables("billingAccounts","billingWebhookEvents","billingWallets","billingUsage","billingCreditPayments");
     const auth=betterAuth(options);
     const client=createAuthClient({plugins:[InferServerPlugin<typeof auth,"betterlens-billing">()]});
     const signup=await auth.api.signUpEmail({body:{email:"demo@example.org",name:"Demo",password:"local-only"},returnHeaders:true});
@@ -179,7 +179,7 @@ try {
     // @ts-expect-error The TOML contains no license named gold.
     const invalid:Order={license:"gold"};
     await (await getMigrations(licenseAuth.options)).runMigrations();
-    checkTables("billingAccounts","billingLicenses","billingLicenseDevices");
+    checkTables("billingAccounts","billingWebhookEvents","billingLicenses","billingLicenseDevices");
     await licenseAuth.$context;
     const features=await licenseAuth.handler(new Request(config.baseURL+"/api/auth/betterlens/features",{headers:{authorization:"Bearer "+key}}));
     deepStrictEqual(await features.json(),{version:1,sessions:true,nameSearch:true,organizations:false,plans:false,credits:false,licenses:true,waitlist:false});
@@ -192,7 +192,7 @@ try {
     await (await getMigrations(options)).runMigrations();
     const auth=betterAuth(options);
     if(!auth.api.beginCheckout || !auth.api.stripeCheckout || !auth.api.stripePortal || !auth.api.stripeWebhook || !auth.api.revenueCatWebhook)throw Error("Missing endpoints");
-    checkTables("billingAccounts","billingLicenses","billingLicenseDevices","waitlist");
+    checkTables("billingAccounts","billingWebhookEvents","billingLicenses","billingLicenseDevices","waitlist");
     const summary=await auth.handler(new Request(config.baseURL+"/api/auth/betterlens/waitlist/overview",{headers:{authorization:"Bearer "+key}}));
     deepStrictEqual((await summary.json()).total,0);
     db.close();`,

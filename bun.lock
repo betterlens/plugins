@@ -14,7 +14,7 @@
     },
     "packages/billing": {
       "name": "@betterlens/billing",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "bin": {
         "billing-verify": "./dist/verify.js",
       },

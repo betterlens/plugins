@@ -6,6 +6,7 @@ import { assertTransactional } from "./credits/balance.js";
 import { schema, welcomeSchema } from "./credits/schema.js";
 import { licenseSchema, licenses, type Licenses } from "./licenses/index.js";
 import { plans, type PlanSync, type RegisteredProviders } from "./subscriptions/index.js";
+import { webhookSchema } from "./payments/events.js";
 import { checkouts } from "./payments/checkout.js";
 import { revenuecat } from "./payments/revenuecat/index.js";
 import type { RevenueCatConfig } from "./payments/revenuecat/subscription.js";
@@ -70,6 +71,7 @@ export function configure<const C extends Settings>(options: BillingOptions<C>) 
     id: "betterlens-billing" as const,
     schema: {
       ...accountSchema(config),
+      ...webhookSchema,
       ...(wallet && schema),
       ...(options.credits?.initialCredits ? welcomeSchema : {}),
       ...(licensing && licenseSchema),

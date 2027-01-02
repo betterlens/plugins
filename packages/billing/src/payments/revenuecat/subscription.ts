@@ -92,7 +92,9 @@ function otherPurchase(
 
 export interface Purchase {
   id: string;
-  mapped: boolean;
+  plan?: string;
+  renewal: boolean;
+  store: string;
   credits: boolean;
   starts?: number;
   expires?: number;
@@ -108,6 +110,7 @@ export async function subscriber<P extends string>(
   purchase?: Purchase,
   protectLive = false,
   testEvent = false,
+  currentId: string | null = null,
 ): Promise<PlanSnapshot<P> | null> {
   const result = await (options.fetch ?? fetch)(
     "https://api.revenuecat.com/v1/subscribers/" + encodeURIComponent(appUserId),
@@ -120,22 +123,23 @@ export async function subscriber<P extends string>(
     revenuecat: { products },
   } = options.catalog;
   const now = +options.now();
-  const expected = purchase?.mapped && (!purchase.expires || purchase.expires > now);
+  const expected = purchase?.plan && (!purchase.expires || purchase.expires > now);
   const pending = purchase?.credits ? purchase.id : undefined;
-  if (expected && purchase.starts && purchase.starts > now) return { defer: true, pending };
   if (!Object.hasOwn(subscriber.entitlements, entitlementId))
-    return expected ? { defer: true, pending, retry: true } : null;
+    return expected ? { retry: true, pending } : null;
   const access = entitlement.parse(subscriber.entitlements[entitlementId]);
   // The v1 response keys subscriptions by product, with the base plan in a separate field.
   const product = access.product_identifier;
   const current = period.parse(subscriber.subscriptions[product]);
-  if (testEvent && !current.is_sandbox) return { defer: true };
+  if (testEvent && !current.is_sandbox) return { ignored: true };
   const environment = current.is_sandbox ? "SANDBOX" : "PRODUCTION";
   const testAccess = environment !== options.environment;
+  const future = !!current.purchase_date && +current.purchase_date > now;
   if (testAccess) {
-    if (!current.is_sandbox || current.store !== "app_store") throw new Error("Unexpected RevenueCat environment");
-    if (expected) return { defer: true, pending, retry: true };
-    if (protectLive) return { defer: true };
+    if (!current.is_sandbox || current.store !== "app_store")
+      throw new Error("Unexpected RevenueCat environment");
+    if (expected) return { retry: true, pending };
+    if (protectLive) return { ignored: true };
     if (current.refunded_at) return null;
   }
   if (current.ownership_type === "FAMILY_SHARED") return null;
@@ -148,20 +152,48 @@ export async function subscriber<P extends string>(
   const matchesOther =
     other && purchase?.id === transactionId(environment, other.store, other.store_transaction_id);
   const newer = purchase?.starts && current.purchase_date && +current.purchase_date > purchase.starts;
-  if (expected && id !== purchase.id && !newer && !matchesOther) return { defer: true, pending, retry: true };
-  if (current.purchase_date && +current.purchase_date > now && !current.refunded_at)
-    return { defer: true, pending };
-  if (current.refunded_at) {
-    return {
-      refund: {
-        reference: id,
-        paymentAmount: 1,
-        refundAmount: 1,
-        adjustedAt: +current.refunded_at,
-        existingOnly: !plan || !options.subscriptions!.hasCredits(plan),
-      },
-    };
+  if (expected && id !== purchase.id && !newer && !matchesOther) {
+    // The authenticated renewal can already cover the next cycle while the subscriber
+    // endpoint still lists the preceding transaction for the same product.
+    if (
+      purchase.renewal &&
+      purchase.store === current.store &&
+      plan &&
+      purchase.plan === plan &&
+      purchase.starts === +current.expires_date &&
+      purchase.expires &&
+      purchase.expires > purchase.starts &&
+      !current.refunded_at &&
+      !other
+    ) {
+      return {
+        source,
+        subscriptionId: purchase.id,
+        plan,
+        expiresAt: new Date(purchase.expires),
+        cycleEnd: purchase.expires,
+        period: { id: purchase.id, reference: purchase.id, paidPlan: plan, ifClaimed: "access-only" },
+      };
+    }
+    return { retry: true, pending };
   }
+  if (expected && id === purchase.id && purchase.plan !== plan)
+    throw new Error("RevenueCat product mismatch");
+  if (current.refunded_at) {
+    const refund = {
+      reference: id,
+      paymentAmount: 1,
+      refundAmount: 1,
+      adjustedAt: +current.refunded_at,
+      existingOnly: !plan || !options.subscriptions!.hasCredits(plan),
+    };
+    if (!future || !plan) return { refund };
+    if (currentId !== id) return { ignored: true, refund };
+    // Undo an early extension without revoking the time already paid for.
+    return { source, subscriptionId: id, plan, expiresAt: current.purchase_date!, refund };
+  }
+  if (future && currentId !== id && !testEvent && !(purchase?.renewal && purchase.id === id))
+    return expected ? { retry: true, pending } : { ignored: true };
   if (!plan) throw new Error("Unmapped RevenueCat product");
   const end =
     access.expires_date && access.expires_date < current.expires_date
@@ -169,13 +201,13 @@ export async function subscriber<P extends string>(
       : current.expires_date;
   const grace = access.grace_period_expires_date ?? current.grace_period_expires_date;
   const expiresAt = grace && grace > end ? grace : end;
-  if (expected && id === purchase.id && expiresAt.getTime() <= now)
-    return { defer: true, pending, retry: true };
+  if (expected && id === purchase.id && expiresAt.getTime() <= now) return { retry: true, pending };
   const subscription = {
     source,
     subscriptionId: id,
     plan,
     expiresAt,
+    cycleEnd: currentId === id ? undefined : +expiresAt,
     conflict: other && platform(other.store),
     pending: matchesOther ? pending : undefined,
   };
@@ -184,5 +216,8 @@ export async function subscriber<P extends string>(
     return subscription;
 
   const paid = (current.price?.amount ?? 0) > 0 || id === purchase?.id;
-  return { ...subscription, period: { id, paidPlan: paid ? plan : undefined, ifClaimed: "access-only" } };
+  return {
+    ...subscription,
+    period: { id, reference: id, paidPlan: paid ? plan : undefined, ifClaimed: "access-only" },
+  };
 }

@@ -116,7 +116,7 @@ export function credits(options: CreditOptions = {}, recurring = false) {
         if (period.expiresAt <= now || (w.periodExpiresAt && period.expiresAt < w.periodExpiresAt))
           return { applied: false, ...balance(w, now) };
         const applied = await payment(tx, w, { reference, amount: period.amount, periodId: reference });
-        if (applied) await activatePeriod(tx, w, period);
+        if (applied) await activatePeriod(tx, w, { id: reference, reference, expiresAt: period.expiresAt });
         return { applied, ...balance(w, now) };
       }),
     refund: (userId: string, refund: string | Refund) =>

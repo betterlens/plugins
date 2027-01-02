@@ -42,6 +42,7 @@ async function fixture(allowPromotionCodes?: boolean) {
     items: {
       data: [
         {
+          id: "si_1",
           price: {
             id: "price",
             product: "prod_premium",
@@ -186,7 +187,7 @@ async function fixture(allowPromotionCodes?: boolean) {
                 proration: false,
               },
             },
-            period: { start },
+            period: { start, end: start + 3600 },
             amount: 999,
             pricing: { price_details: { price: "price", product: "prod_premium" } },
           },

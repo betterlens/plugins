@@ -102,7 +102,7 @@ export const schema = {
         references: { model: "user", field: "id", onDelete: "set null" },
       },
       reference: { type: "string", required: true, unique: true },
-      periodId: { type: "string", required: false, unique: true },
+      periodId: { type: "string", required: false },
       amount: units,
       packId: { type: "string", required: false },
       quantity: { type: "number", required: false },
@@ -113,7 +113,7 @@ export const schema = {
       paymentAmount: units,
       adjustedAt: units,
     },
-    indexes: [{ fields: ["userId", "purchasedAt"] }],
+    indexes: [{ fields: ["userId", "purchasedAt"] }, { fields: ["userId", "periodId"] }],
   },
 } satisfies BetterAuthPlugin["schema"];
 

@@ -43,6 +43,7 @@ interface Purchase {
   amount: number | null;
   periodId?: string;
   ifClaimed?: "access-only";
+  upgrade?: boolean;
 }
 
 function refunded(credit: number, payment: Pick<Refund, "refundAmount" | "paymentAmount">) {
@@ -88,6 +89,9 @@ export async function payment(tx: Tx, w: Wallet, change: Purchase | Refund) {
     // A verified payment can precede the subscriber lookup that determines its allowance.
     const units = change.amount === null && periodId ? 0 : amount(change.amount ?? 0);
     if (receipt.amount || receipt.periodId) {
+      // An upgrade was settled for the difference against the original cycle.
+      if (receipt.periodId && periodId && !receipt.pending && (change.ifClaimed || change.upgrade))
+        return false;
       if (receipt.periodId !== periodId || (units && receipt.amount && receipt.amount !== units))
         throw new CreditError("CONFLICT");
       return false;
@@ -112,30 +116,56 @@ export async function payment(tx: Tx, w: Wallet, change: Purchase | Refund) {
   return applied;
 }
 
-// Rechecking the same period only updates its deadline. A new allowance requires an unused receipt.
+/*
+ * Each payment is settled once by reference. A paid upgrade shares the current
+ * cycle so spending, reservations and refunds keep their original period ID.
+ */
 export async function activatePeriod(
   tx: Tx,
   w: Wallet,
-  period?: Pick<Period, "id" | "expiresAt"> & { planUnits?: number },
+  period?: Pick<Period, "id" | "expiresAt"> & { reference?: string; planUnits?: number; upgrade?: boolean },
 ) {
+  const previous = w.periodExpiresAt;
   w.periodExpiresAt = null;
-  if (!period) return;
-  if (period.id !== w.periodId) {
-    const where = [
-      { field: "userId", value: w.userId },
-      { field: "periodId", value: identifier(period.id) },
-      { field: "pending", value: true },
-    ];
-    const receipt = await tx.findOne<Receipt>({ model: "billingCreditPayments", where });
-    if (!receipt) return;
-    const units = receipt.amount || period.planUnits || 0;
-    await tx.update({
-      model: "billingCreditPayments",
-      where,
-      update: { pending: false, amount: units },
+  if (!period) return false;
+  if (!period.upgrade && period.id === w.periodId) {
+    w.periodExpiresAt = period.expiresAt;
+    return false;
+  }
+
+  const model = "billingCreditPayments";
+  const user = { field: "userId", value: w.userId };
+  // A subscription update can confirm a payment received before activation.
+  const where = period.reference
+    ? [user, { field: "reference", value: period.reference }]
+    : [user, { field: "periodId", value: identifier(period.id) }, { field: "pending", value: true }];
+  const receipt = await tx.findOne<Receipt>({ model, where });
+  if (!receipt?.pending) {
+    if (period.upgrade || (receipt?.periodId && receipt.periodId === w.periodId))
+      w.periodExpiresAt = period.expiresAt;
+    return false;
+  }
+
+  if (receipt.periodId !== period.id) throw new CreditError("CONFLICT");
+  let units = receipt.amount || period.planUnits || 0;
+  if (period.upgrade) {
+    if (!w.periodId || previous?.getTime() !== +period.expiresAt) throw new CreditError("CONFLICT");
+    const paid = await tx.findMany<Receipt>({
+      model,
+      where: [user, { field: "periodId", value: w.periodId }, { field: "pending", value: false }],
+      limit: Number.MAX_SAFE_INTEGER,
     });
+    units = Math.max(0, units - paid.reduce((sum, row) => sum + row.amount, 0));
+    w.periodCredits += units - refunded(units, receipt);
+  } else {
     w.periodId = period.id;
     w.periodCredits = units - refunded(units, receipt);
   }
+  await tx.update({
+    model,
+    where: [{ field: "reference", value: receipt.reference }],
+    update: { pending: false, amount: units, periodId: w.periodId },
+  });
   w.periodExpiresAt = period.expiresAt;
+  return true;
 }
