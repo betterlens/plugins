@@ -1,7 +1,7 @@
 import type { BetterAuthPlugin } from "better-auth";
 import { credits, type CreditOptions, type Credits } from "./credits/index.js";
 import { assertTransactional } from "./credits/balance.js";
-import { schema, welcomeSchema } from "./credits/schema.js";
+import { accountOwner, creditFields, periodSchema, usageSchema, welcomeSchema } from "./credits/schema.js";
 import { configure, type BillingOptions } from "./plugin.js";
 import type { Licenses } from "./licenses/index.js";
 import type { Settings, StripeOffer } from "./catalog.js";
@@ -21,7 +21,17 @@ function standalone(options: CreditOptions) {
   const wallet = credits(options);
   const plugin = {
     id: "betterlens-billing" as const,
-    schema: { ...schema, ...(options.initialCredits ? welcomeSchema : {}) },
+    schema: {
+      billingAccounts: {
+        fields: {
+          userId: accountOwner,
+          ...creditFields,
+        },
+      },
+      ...periodSchema,
+      ...usageSchema,
+      ...(options.initialCredits ? welcomeSchema : {}),
+    },
     endpoints: wallet.endpoints,
     init(ctx) {
       assertTransactional(ctx.adapter);

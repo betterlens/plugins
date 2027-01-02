@@ -119,7 +119,7 @@ try {
       revenuecat:{entitlement:"paid",apiKey:"test",environment:"SANDBOX",webhookToken:"local-only-betterlens-webhook-1234"}}});
     const options={...config,plugins:[plugin] as [typeof plugin]};
     await (await getMigrations(options)).runMigrations();
-    checkTables("billingAccounts","billingWebhookEvents","billingWallets","billingUsage","billingCreditPayments");
+    checkTables("billingAccounts","billingWebhookEvents","billingPeriods","billingUsage","billingPayments");
     const auth=betterAuth(options);
     const client=createAuthClient({plugins:[InferServerPlugin<typeof auth,"betterlens-billing">()]});
     const signup=await auth.api.signUpEmail({body:{email:"demo@example.org",name:"Demo",password:"local-only"},returnHeaders:true});
@@ -192,7 +192,7 @@ try {
     await (await getMigrations(options)).runMigrations();
     const auth=betterAuth(options);
     if(!auth.api.beginCheckout || !auth.api.stripeCheckout || !auth.api.stripePortal || !auth.api.stripeWebhook || !auth.api.revenueCatWebhook)throw Error("Missing endpoints");
-    checkTables("billingAccounts","billingWebhookEvents","billingLicenses","billingLicenseDevices","waitlist");
+    checkTables("billingAccounts","billingWebhookEvents","billingLicenses","billingLicenseDevices","billingPayments","billingPeriods","waitlist");
     const summary=await auth.handler(new Request(config.baseURL+"/api/auth/betterlens/waitlist/overview",{headers:{authorization:"Bearer "+key}}));
     deepStrictEqual((await summary.json()).total,0);
     db.close();`,

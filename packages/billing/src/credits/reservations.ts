@@ -101,7 +101,7 @@ export async function finish(tx: Tx, w: Wallet, now: Date, id: string, actual: n
     return receipt(w, r, true, now);
   }
   const held = r.periodReserved + r.permanentReserved;
-  giveBack(w, r, Math.min(consumed, held));
+  await giveBack(tx, w, r, Math.min(consumed, held));
   if (consumed > held) {
     const excess = consumed - held;
     const monthly = r.periodId === w.periodId ? Math.max(0, balance(w, now).periodCredits) : 0;

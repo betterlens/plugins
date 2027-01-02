@@ -146,7 +146,11 @@ async function fixture(allowPromotionCodes?: boolean) {
   const readPlan = () => billing.subscriptions.get(id);
   const where = [{ field: "userId", value: id }];
   await adapter.create({ model: "billingAccounts", data: { userId: id, stripeCustomerId: customer } });
-  const row = () => adapter.findOne<Record<string, unknown>>({ model: "billingAccounts", where });
+  const row = async () =>
+    ({
+      ...(await adapter.findOne<Record<string, unknown>>({ model: "billingAccounts", where })),
+      plan: (await readPlan()).plan,
+    }) as Record<string, unknown>;
   const startWeb = () => request("/stripe/checkout", { subscription: "premium" }, headers);
   const begin = (platform = "ios") => request("/billing/begin-checkout", { platform }, headers);
   const post = (path: string, data = {}) => request("/billing/" + path, data, headers);
@@ -253,6 +257,8 @@ test("a fully discounted subscription grants and renews access without funding c
   item.current_period_start = item.current_period_end;
   item.current_period_end += 3600;
   expect((await f.sendStripe("customer.subscription.updated")).status).toBe(200);
+  expect((await f.readPlan()).planExpiresAt).toEqual(new Date(item.current_period_start * 1000));
+  f.time.advance(3600000);
   expect((await f.readPlan()).planExpiresAt).toEqual(new Date(item.current_period_end * 1000));
   expect((await f.wallet.balance(f.id)).available).toBe(0);
 });
@@ -676,13 +682,16 @@ async function overlappingSubscriptions() {
   return f;
 }
 
-test("a balance read at confirmed expiry hands off once, preserving only permanent credits", async () => {
+test("a confirmed expiration webhook hands off once, preserving only permanent credits", async () => {
   const f = await overlappingSubscriptions();
   await f.wallet.purchase(f.id, "pack", 10);
   await f.wallet.consume(f.id, f.time.operationId(), 30);
   await f.wallet.reserve(f.id, f.time.operationId(), 20);
   f.time.advance(3600000);
   f.state.stripe = false;
+  expect((await f.wallet.balance(f.id)).periodCredits).toBe(0);
+  expect(f.reads).toEqual({ stripe: 1, mobile: 1 });
+  await f.sendStripe("customer.subscription.deleted");
   expect(await f.wallet.balance(f.id)).toMatchObject({ periodCredits: 80, permanentCredits: 10 });
   expect(await f.readPlan()).toMatchObject({ plan: "premium", subscriptionSource: "ios" });
   expect(await f.claims()).toMatchObject({ plan: "premium", subscriptionSource: "ios" });

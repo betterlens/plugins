@@ -45,7 +45,7 @@ test("failed or repeated funding and invalid amounts leave all money intact", as
     "Invalid credit amount",
   );
   expect((await wallet.balance(id)).available).toBe(3_000_000_000);
-  expect(await adapter.count({ model: "billingCreditPayments" })).toBe(1);
+  expect(await adapter.count({ model: "billingPayments" })).toBe(1);
 });
 
 test("older grants never replace a newer wallet period and a consumed operation cannot repeat", async () => {
@@ -75,10 +75,10 @@ test("first balance and concurrent first writes leave the Better Auth profile un
   const before = await profile();
   time.advance(10_000);
   expect((await plugin.credits.balance(id)).available).toBe(0);
-  expect(await adapter.count({ model: "billingWallets" })).toBe(0);
+  expect(await adapter.count({ model: "billingAccounts" })).toBe(0);
   await Promise.all(["a", "b"].map((ref) => plugin.credits.purchase(id, ref, 5)));
   expect((await plugin.credits.balance(id)).available).toBe(10);
-  expect(await adapter.count({ model: "billingWallets" })).toBe(1);
+  expect(await adapter.count({ model: "billingAccounts" })).toBe(1);
   expect(await profile()).toEqual(before);
 });
 
@@ -90,7 +90,7 @@ test("a balance read only writes when a hold actually expires", async () => {
   const { id } = await user();
   const row = () =>
     adapter.findOne<{ touchedAt: Date }>({
-      model: "billingWallets",
+      model: "billingAccounts",
       where: [{ field: "userId", value: id }],
     });
   await wallet.renew(id, { id: "month", amount: 5, expiresAt: new Date(+time.now() + 1000) });

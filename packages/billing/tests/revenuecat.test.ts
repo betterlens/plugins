@@ -82,13 +82,7 @@ async function fixture(initialCredits = 0, environment: "SANDBOX" | "PRODUCTION"
       { authorization: "Bearer " + auth },
     );
   }
-  const plan = async (userId = id) =>
-    (
-      await adapter.findOne<{ plan: string }>({
-        model: "billingAccounts",
-        where: [{ field: "userId", value: userId }],
-      })
-    )?.plan ?? "free";
+  const plan = async (userId = id) => (await billing.subscriptions.get(userId)).plan;
   return {
     apiPlan: () => auth.api.getSubscription({ headers }),
     jwtPlan: async () => {
@@ -138,7 +132,7 @@ test("unrelated RevenueCat events do not contact the provider or create billing 
   expect((await send("UNRELATED_EVENT")).status).toBe(200);
   expect(calls()).toBe(0);
   expect(await adapter.count({ model: "billingAccounts" })).toBe(0);
-  expect(await adapter.count({ model: "billingWallets" })).toBe(0);
+  expect(await adapter.count({ model: "billingPeriods" })).toBe(0);
 });
 
 test("RevenueCat reads current entitlement, respects cancellation through expiry and deduplicates renewals", async () => {
@@ -369,7 +363,7 @@ test("missing and zero prices grant access only until the matching payment is co
   expect(await plan()).toBe("pro");
   const purchase = { store: "APP_STORE", transaction_id: "one", price: 5 };
   await send("RENEWAL", { ...purchase, transaction_id: "old" });
-  expect(await adapter.count({ model: "billingCreditPayments" })).toBe(0);
+  expect(await adapter.count({ model: "billingPayments" })).toBe(0);
   expect((await wallet.balance(id)).available).toBe(0);
   await send("RENEWAL", purchase);
   await provider.refresh(id);
@@ -380,7 +374,7 @@ test("missing and zero prices grant access only until the matching payment is co
   expect((await wallet.balance(id)).available).toBe(0);
 });
 
-test("RevenueCat keeps access in sync without receipts for unrelated or zero-credit products", async () => {
+test("RevenueCat records the confirmed zero-credit subscription and skips unrelated products", async () => {
   const { current, send, adapter, plan, provider, id, time } = await fixture();
   Object.assign(current, { store: "play_store", product_plan_identifier: "access" });
   for (const product_id of ["unrelated", "monthly:access"]) {
@@ -400,7 +394,7 @@ test("RevenueCat keeps access in sync without receipts for unrelated or zero-cre
   current.refunded_at = time.now().toISOString();
   await provider.refresh(id);
   expect(await plan()).toBe("free");
-  expect(await adapter.count({ model: "billingCreditPayments" })).toBe(0);
+  expect(await adapter.count({ model: "billingPayments" })).toBe(1);
 });
 
 test("RevenueCat keeps a refund before purchase and recognizes a receipt without its product ID", async () => {
@@ -413,7 +407,7 @@ test("RevenueCat keeps a refund before purchase and recognizes a receipt without
   time.advance(1);
   expect((await send("REFUND_REVERSED", { ...event, product_id: undefined })).status).toBe(200);
   expect((await wallet.balance(id)).available).toBe(30);
-  expect(await adapter.count({ model: "billingCreditPayments" })).toBe(1);
+  expect(await adapter.count({ model: "billingPayments" })).toBe(1);
 });
 
 test("RevenueCat pack refunds and reversals adjust the same purchase without a subscriber lookup", async () => {
@@ -498,7 +492,7 @@ test("missing paid purchase keeps access, stores payment and retries until Reven
   Object.assign(subscriber, { entitlements: {} });
   expect((await send("INITIAL_PURCHASE", sale)).status).toBe(503);
   expect((await send("INITIAL_PURCHASE", sale)).status).toBe(503);
-  expect(await adapter.count({ model: "billingCreditPayments" })).toBe(1);
+  expect(await adapter.count({ model: "billingPayments" })).toBe(1);
   expect((await readPlan()).plan).toBe("free");
   expect((await wallet.balance(id)).available).toBe(0);
   subscriber.entitlements = attached;
@@ -514,7 +508,7 @@ test("missing paid purchase keeps access, stores payment and retries until Reven
   expect((await wallet.balance(id)).available).toBe(75);
 });
 
-test("early renewal immediately replaces unused credits and extends access once", async () => {
+test("early renewal preserves unused credits until the next period", async () => {
   const { send, current, wallet, readPlan, calls, id, time, billing, provider, apiPlan } = await fixture();
   await provider.refresh(id);
   await wallet.consume(id, time.operationId(), 75);
@@ -534,8 +528,8 @@ test("early renewal immediately replaces unused credits and extends access once"
     price: null,
   });
   expect((await send("RENEWAL", renewal)).status).toBe(200);
-  expect((await readPlan()).planExpiresAt).toEqual(new Date(renewal.expiration_at_ms));
-  expect((await wallet.balance(id)).available).toBe(100);
+  expect((await readPlan()).planExpiresAt).toEqual(new Date(starts));
+  expect((await wallet.balance(id)).available).toBe(25);
   expect(calls()).toBe(2);
   time.advance(300000);
   expect((await apiPlan()).plan).toBe("pro");
@@ -619,7 +613,7 @@ test("RevenueCat without a wallet still refreshes access and rejects a missing p
   active = true;
   expect((await purchase()).status).toBe(200);
   expect(
-    await adapter.findOne({ model: "billingAccounts", where: [{ field: "userId", value: id }] }),
+    await adapter.findOne({ model: "billingPeriods", where: [{ field: "userId", value: id }] }),
   ).toMatchObject({
     plan: "plus",
   });
@@ -691,7 +685,7 @@ test("packs alone require no entitlement, count quantities once and keep credits
   const { request, user } = await setup([plugin]);
   const { id } = await user();
   const other = await user("other@example.org");
-  expect(plugin.schema).not.toHaveProperty("billingAccounts");
+  expect(plugin.schema).toHaveProperty("billingAccounts");
   expect(plugin.schema).not.toHaveProperty("user");
   const event = {
     type: "NON_RENEWING_PURCHASE",
@@ -749,7 +743,7 @@ test("TestFlight unlocks the account without funding a wallet or replacing a liv
     10,
     "PRODUCTION",
   );
-  const usage = () => adapter.findOne({ model: "billingWallets", where: [{ field: "userId", value: id }] });
+  const usage = () => adapter.findOne({ model: "billingAccounts", where: [{ field: "userId", value: id }] });
   await wallet.consume(id, time.operationId(), 3);
   const event = { store: "APP_STORE", product_id: "monthly", transaction_id: "one", price: 4.99 };
   expect((await send("INITIAL_PURCHASE", event)).status).toBe(200);
@@ -786,7 +780,7 @@ test("refunding an early renewal removes its credits and caps access at the old 
     expiration_at_ms: starts + 300000,
   };
   expect((await send("RENEWAL", renewal)).status).toBe(200);
-  expect((await wallet.balance(id)).available).toBe(100);
+  expect((await wallet.balance(id)).available).toBe(25);
   Object.assign(current, {
     store_transaction_id: "next",
     purchase_date: new Date(starts).toISOString(),
@@ -795,7 +789,7 @@ test("refunding an early renewal removes its credits and caps access at the old 
   });
   expect((await send("CANCELLATION", { ...renewal, cancel_reason: "CUSTOMER_SUPPORT" })).status).toBe(200);
   expect((await readPlan()).planExpiresAt).toEqual(new Date(starts));
-  expect((await wallet.balance(id)).available).toBe(0);
+  expect((await wallet.balance(id)).available).toBe(25);
   time.advance(300000);
   expect((await readPlan()).plan).toBe("free");
   expect((await wallet.balance(id)).available).toBe(0);
@@ -855,7 +849,7 @@ test("RevenueCat records authenticated retries, ignored and failed deliveries fo
   expect(await adapter.count({ model, where: [{ field: "eventId", value: event.id }] })).toBe(4);
 });
 
-test("TestFlight in production immediately renews access without paid credits or a second webhook", async () => {
+test("TestFlight in production renews access at the period boundary without paid credits or a second webhook", async () => {
   const { current, send, apiPlan, id, wallet, time, calls } = await fixture(0, "PRODUCTION");
   await send("INITIAL_PURCHASE", { store: "APP_STORE", transaction_id: "one", price: 5 });
   const starts = current.expires_date;
@@ -864,7 +858,7 @@ test("TestFlight in production immediately renews access without paid credits or
   current.store_transaction_id = "next";
   current.expires_date = new Date(Date.parse(starts) + 300000).toISOString();
   await send("RENEWAL", { store: "APP_STORE", transaction_id: "next", price: 5 });
-  expect((await apiPlan()).planExpiresAt).toEqual(new Date(current.expires_date));
+  expect((await apiPlan()).planExpiresAt).toEqual(new Date(starts));
   time.advance(34000);
   expect(await apiPlan()).toMatchObject({ plan: "pro", planExpiresAt: new Date(current.expires_date) });
   expect((await wallet.balance(id)).periodCredits).toBe(0);
@@ -891,7 +885,7 @@ test("a failed audit write cannot undo a payment or cause redelivery", async () 
   }
 });
 
-test("an early paid renewal is usable even while the subscriber API still reports the previous cycle", async () => {
+test("an early paid renewal takes effect locally even while the subscriber API still reports the previous cycle", async () => {
   const { id, send, current, provider, time, wallet, readPlan, adapter } = await fixture();
   await provider.refresh(id);
   await wallet.consume(id, time.operationId(), 100);
@@ -906,17 +900,17 @@ test("an early paid renewal is usable even while the subscriber API still report
     expiration_at_ms: starts + 300000,
   };
   expect((await send("RENEWAL", event)).status).toBe(200);
-  expect(await wallet.balance(id)).toMatchObject({ periodCredits: 100, permanentCredits: 10 });
-  await wallet.consume(id, time.operationId(), 10);
+  expect(await wallet.balance(id)).toMatchObject({ periodCredits: 0, permanentCredits: 10 });
   expect((await send("RENEWAL", event)).status).toBe(200);
   await provider.refresh(id);
   time.advance(300001);
+  await wallet.consume(id, time.operationId(), 10);
   expect((await readPlan()).planExpiresAt).toEqual(new Date(event.expiration_at_ms));
   expect(await wallet.balance(id)).toMatchObject({ periodCredits: 90, permanentCredits: 10 });
-  expect(await adapter.count({ model: "billingCreditPayments" })).toBe(3);
+  expect(await adapter.count({ model: "billingPayments" })).toBe(3);
 });
 
-test("a paid Play upgrade on the same expiry adds the difference even with an empty wallet", async () => {
+test("a paid Play upgrade on the same expiry grants the full new quota even with an empty wallet", async () => {
   const { id, current, send, wallet, adapter, time, provider } = await fixture();
   Object.assign(current, { store: "play_store", product_plan_identifier: "basic" });
   await provider.refresh(id);
@@ -937,18 +931,81 @@ test("a paid Play upgrade on the same expiry adds the difference even with an em
   await wallet.consume(id, time.operationId(), 10);
   await send("INITIAL_PURCHASE", upgrade);
   await provider.refresh(id);
-  expect((await wallet.balance(id)).available).toBe(50);
+  expect((await wallet.balance(id)).available).toBe(90);
   const where = [{ field: "userId", value: id }];
-  const model = "billingCreditPayments";
+  const model = "billingPayments";
   expect(await adapter.count({ model })).toBe(2);
   expect(
     await adapter.findOne({
       model,
       where: [...where, { field: "reference", value: "rc:SANDBOX:play_store:upgrade" }],
     }),
-  ).toMatchObject({ amount: 60, periodId: "rc:SANDBOX:play_store:one", pending: false });
-  expect(await adapter.findOne({ model: "billingWallets", where })).toMatchObject({
-    creditsConsumed: 50,
-    requestCount: 2,
+  ).toMatchObject({ amount: 100, periodId: "rc:SANDBOX:play_store:upgrade" });
+  expect(
+    await adapter.findOne({
+      model: "billingPeriods",
+      where: [...where, { field: "periodId", value: "rc:SANDBOX:play_store:upgrade" }],
+    }),
+  ).toMatchObject({
+    creditsConsumed: 10,
+    requestCount: 1,
   });
+});
+
+/* Regression cases from the renewal audit */
+for (const refundFirst of [true, false]) {
+  test(
+    "a refunded future renewal cannot replace today's balance, refund first = " + refundFirst,
+    async () => {
+      const { provider, time, current, send, wallet, readPlan, id } = await fixture();
+      await provider.refresh(id);
+      await wallet.consume(id, time.operationId(), 75);
+      const start = Date.parse(current.expires_date);
+      const sale = {
+        product_id: "monthly",
+        transaction_id: "next",
+        store: "APP_STORE",
+        price: 5,
+        purchased_at_ms: start,
+        expiration_at_ms: start + 300000,
+      };
+      if (!refundFirst) expect((await send("RENEWAL", sale)).status).toBe(200);
+      expect(
+        (await send("CANCELLATION", { ...sale, price: -5, cancel_reason: "CUSTOMER_SUPPORT" })).status,
+      ).toBe(200);
+      expect((await send("RENEWAL", sale)).status).toBe(200);
+      expect((await readPlan()).planExpiresAt).toEqual(new Date(start));
+      expect((await wallet.balance(id)).available).toBe(25);
+      time.advance(300000);
+      expect((await readPlan()).plan).toBe("free");
+      expect((await wallet.balance(id)).available).toBe(0);
+    },
+  );
+}
+
+test("a renewal with a stale entitlement retries without consuming its future grant", async () => {
+  const { current, subscriber, send, time, wallet, provider, id, readPlan } = await fixture();
+  await provider.refresh(id);
+  await wallet.consume(id, time.operationId(), 100);
+  const start = Date.parse(current.expires_date);
+  const event = {
+    product_id: "monthly",
+    transaction_id: "next",
+    store: "APP_STORE",
+    price: 5,
+    purchased_at_ms: start,
+    expiration_at_ms: start + 300000,
+  };
+  Object.assign(subscriber.entitlements.paid, { expires_date: current.expires_date });
+  current.purchase_date = current.expires_date;
+  current.store_transaction_id = "next";
+  current.expires_date = new Date(event.expiration_at_ms).toISOString();
+  expect((await send("RENEWAL", event)).status).toBe(503);
+  expect((await readPlan()).planExpiresAt).toEqual(new Date(start));
+  time.advance(300001);
+  Object.assign(subscriber.entitlements.paid, { expires_date: current.expires_date });
+  expect((await send("RENEWAL", event)).status).toBe(200);
+  await wallet.consume(id, time.operationId(), 10);
+  await provider.refresh(id);
+  expect((await wallet.balance(id)).available).toBe(90);
 });

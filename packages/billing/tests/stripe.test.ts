@@ -193,7 +193,7 @@ test("signed events refresh from Stripe and paid cycles grant once", async () =>
   expect(reads()).toBe(0);
   expect((await send("customer.subscription.created", sub)).status).toBe(200);
   expect(
-    await adapter.findOne({ model: "billingAccounts", where: [{ field: "userId", value: id }] }),
+    await adapter.findOne({ model: "billingPeriods", where: [{ field: "userId", value: id }] }),
   ).toMatchObject({
     plan: "pro",
   });
@@ -315,7 +315,7 @@ test("incompatible invoice formats fail visibly and a corrected delivery funds t
   expect((await wallet.balance(id)).available).toBe(60);
 });
 
-test("a paid upgrade adds only the quota difference to a delayed base payment", async () => {
+test("a paid plan change replaces a delayed base payment with a fresh quota", async () => {
   const { id, wallet, send, invoice, line, plan, sub, time } = await fixture();
   expect((await send("customer.subscription.created", sub)).status).toBe(200);
   const proration = structuredClone(invoice);
@@ -330,7 +330,7 @@ test("a paid upgrade adds only the quota difference to a delayed base payment", 
   await wallet.consume(id, time.operationId(), 5);
   expect((await send("invoice.paid", proration)).status).toBe(200);
   expect((await send("invoice.paid", invoice)).status).toBe(200);
-  expect((await wallet.balance(id)).available).toBe(55);
+  expect((await wallet.balance(id)).available).toBe(60);
 });
 
 test("trials, zero charges, prorations and unrelated items never fund a cycle", async () => {
@@ -424,17 +424,17 @@ test("Stripe ignores unrelated refunds and preserves refunds that precede credit
     expect((await send("charge.refunded", charge)).status).toBe(200);
   pack.price.product = "unrelated";
   await refund(charges.ch_pack);
-  for (const product of ["unrelated", "prod_basic"]) {
+  for (const product of ["unrelated", "another_unmapped_product"]) {
     line.pricing.price_details.product = product;
     await refund(charges.ch_sub);
   }
-  expect(await adapter.count({ model: "billingCreditPayments" })).toBe(0);
+  expect(await adapter.count({ model: "billingPayments" })).toBe(0);
 
   pack.price.product = "prod_pack";
   line.pricing.price_details.product = "prod_pro";
   await refund(charges.ch_pack);
   await refund(charges.ch_sub);
-  expect(await adapter.count({ model: "billingCreditPayments" })).toBe(2);
+  expect(await adapter.count({ model: "billingPayments" })).toBe(2);
   await send("customer.subscription.created", sub);
   expect((await send("invoice.paid", invoice)).status).toBe(200);
   const session = {
@@ -446,7 +446,7 @@ test("Stripe ignores unrelated refunds and preserves refunds that precede credit
   };
   expect((await send("checkout.session.completed", session)).status).toBe(200);
   expect(await wallet.balance(id)).toMatchObject({ periodCredits: 0, permanentCredits: 15 });
-  expect(await adapter.count({ model: "billingCreditPayments" })).toBe(2);
+  expect(await adapter.count({ model: "billingPayments" })).toBe(2);
 });
 
 test("Stripe refunds target the original invoice or pack even after a price change", async () => {
@@ -524,9 +524,9 @@ test("JWTs and subscription reads stay local even after expiry", async () => {
   expect(await readPlan()).toMatchObject({ plan: "free", planExpiresAt: null });
   expect(reads()).toBe(1);
   expect(await wallet.balance(id)).toMatchObject({ available: 0, periodExpiresAt: null });
-  expect(reads()).toBe(2);
+  expect(reads()).toBe(1);
   await plugin.refresh(id);
-  expect(reads()).toBe(3);
+  expect(reads()).toBe(2);
 });
 
 test("concurrent subscription reads cannot let a slower response overwrite newer state", async () => {
@@ -720,7 +720,7 @@ test("Stripe subscriptions without a wallet refresh access and retry failed prov
   };
   Object.assign(client.subscriptions, { list: async () => ({ data: [sub], has_more: false }) });
   expect((await send("customer.subscription.created")).status).toBe(200);
-  expect(await adapter.findOne({ model: "billingAccounts", where })).toMatchObject({ plan: "pro" });
+  expect(await adapter.findOne({ model: "billingPeriods", where })).toMatchObject({ plan: "pro" });
   Object.assign(client.subscriptions, {
     list: async () => {
       throw new Error("offline");
@@ -730,7 +730,7 @@ test("Stripe subscriptions without a wallet refresh access and retry failed prov
   expect((await send("invoice.paid")).status).toBe(200);
   Object.assign(client.subscriptions, { list: async () => ({ data: [], has_more: false }) });
   expect((await send("customer.subscription.deleted")).status).toBe(200);
-  expect(await adapter.findOne({ model: "billingAccounts", where })).toMatchObject({ plan: "free" });
+  expect(await adapter.findOne({ model: "billingPeriods", where })).toMatchObject({ enabled: false });
 });
 
 test("a Stripe pack-only catalog can check out repeatedly without plan fields or a five-minute lock", async () => {
@@ -768,7 +768,7 @@ test("a Stripe pack-only catalog can check out repeatedly without plan fields or
   expect(calls).toBe(2);
 });
 
-test("an early Stripe invoice funds the next period immediately and only once", async () => {
+test("an early Stripe invoice funds the next period at its start and only once", async () => {
   const { wallet, id, send, item, line, invoice, time, readPlan, adapter, reads } = await fixture();
   await send("invoice.paid", invoice);
   await wallet.consume(id, time.operationId(), 25);
@@ -777,8 +777,8 @@ test("an early Stripe invoice funds the next period immediately and only once", 
   line.period = { start: item.current_period_start, end: item.current_period_end };
   invoice.id = "in_next";
   await send("invoice.paid", invoice);
-  expect((await wallet.balance(id)).available).toBe(60);
-  expect((await readPlan()).planExpiresAt).toEqual(new Date(line.period.end * 1000));
+  expect((await wallet.balance(id)).available).toBe(35);
+  expect((await readPlan()).planExpiresAt).toEqual(new Date(line.period.start * 1000));
   expect(reads()).toBe(2);
   const rows = await adapter.findMany<{ status: string; payload: { objectId: string } }>({
     model: "billingWebhookEvents",
@@ -805,7 +805,7 @@ test("a paid future invoice survives a stale Stripe read at the renewal boundary
   line.period = { start: item.current_period_end, end: item.current_period_end + 2000 };
   invoice.id = "in_next";
   await send("invoice.paid", invoice);
-  expect((await readPlan()).planExpiresAt).toEqual(new Date(line.period.end * 1000));
+  expect((await readPlan()).planExpiresAt).toEqual(new Date(line.period.start * 1000));
   time.advance(2_000_000);
   expect((await readPlan()).plan).toBe("pro");
   expect(reads()).toBe(2);
@@ -819,7 +819,7 @@ test("a paid future invoice survives a stale Stripe read at the renewal boundary
   expect(reads()).toBe(4);
 });
 
-test("Stripe upgrade keeps usage and holds, and only its payment is refunded", async () => {
+test("Stripe plan change isolates usage, holds and refunds from its predecessor", async () => {
   const { id, wallet, send, sub, item, invoice, line, time, charges, adapter } = await fixture();
   const base = structuredClone(invoice);
   base.id = "in_base";
@@ -838,22 +838,25 @@ test("Stripe upgrade keeps usage and holds, and only its payment is refunded", a
   line.period.start += 100;
   expect((await send("invoice.paid", invoice)).status).toBe(200);
   expect((await send("invoice.paid", invoice)).status).toBe(200);
-  expect(await wallet.balance(id)).toMatchObject({ available: 30, reservedCredits: 5 });
-  expect((await wallet.release(id, hold)).available).toBe(35);
+  expect(await wallet.balance(id)).toMatchObject({ available: 60, reservedCredits: 5 });
+  expect((await wallet.release(id, hold)).available).toBe(60);
   const where = [{ field: "userId", value: id }];
-  const periodId = "stripe:" + sub.id + ":" + item.current_period_start;
-  expect(await adapter.findOne({ model: "billingWallets", where })).toMatchObject({
-    periodId,
-    creditsConsumed: 25,
-    requestCount: 1,
+  const periods = await adapter.findMany({
+    model: "billingPeriods",
+    where,
+    sortBy: { field: "startsAt", direction: "asc" },
   });
-  const receipts = await adapter.findMany({ model: "billingCreditPayments", where });
+  expect(periods).toMatchObject([
+    { endsAt: new Date(line.period.start * 1000), quota: 30, creditsConsumed: 25, requestCount: 1 },
+    { startsAt: new Date(line.period.start * 1000), quota: 60, creditsConsumed: 0, requestCount: 0 },
+  ]);
+  const receipts = await adapter.findMany({ model: "billingPayments", where });
   expect(receipts).toHaveLength(2);
-  for (const payment of receipts) expect(payment).toMatchObject({ amount: 30, periodId, pending: false });
   await send("charge.refunded", charges.ch_sub);
   await send("charge.refunded", charges.ch_sub);
-  expect((await wallet.balance(id)).available).toBe(5);
+  expect((await wallet.balance(id)).available).toBe(0);
 
+  time.advance(2_000_000);
   item.current_period_start = item.current_period_end;
   item.current_period_end += 2000;
   line.period = { start: item.current_period_start, end: item.current_period_end };
@@ -866,17 +869,17 @@ test("Stripe upgrade keeps usage and holds, and only its payment is refunded", a
   expect((await wallet.balance(id)).available).toBe(60);
 });
 
-test("a paid proration before the base payment requests a retry instead of granting a full cycle", async () => {
+test("a paid plan change before the base payment grants the new quota exactly once", async () => {
   const { id, wallet, send, invoice, line } = await fixture();
   const base = structuredClone(invoice);
   base.id = "in_base";
   base.lines.data[0]!.pricing.price_details = { price: "price_plus", product: "prod_plus" };
   invoice.billing_reason = "subscription_update";
   line.parent.subscription_item_details.proration = true;
-  expect((await send("invoice.paid", invoice)).status).toBe(503);
-  expect((await wallet.balance(id)).available).toBe(0);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(60);
   await send("invoice.paid", base);
-  expect((await wallet.balance(id)).available).toBe(30);
+  expect((await wallet.balance(id)).available).toBe(60);
   expect((await send("invoice.paid", invoice)).status).toBe(200);
   expect((await wallet.balance(id)).available).toBe(60);
 });
@@ -890,4 +893,163 @@ test("an invoice missing from the subscriber lookup retries until the subscripti
   subscriptions.push(sub);
   expect((await send("invoice.paid", invoice)).status).toBe(200);
   expect((await wallet.balance(id)).available).toBe(60);
+});
+
+/* Regression cases from the renewal audit */
+for (const shorter of [false, true]) {
+  test("Stripe retains a competing payment until handoff, shorter replacement = " + shorter, async () => {
+    const { invoice, send, subscriptions, sub, wallet, id, time, readPlan } = await fixture();
+    expect((await send("invoice.paid", invoice)).status).toBe(200);
+    const other = structuredClone(sub);
+    other.id = "sub_b";
+    const item = other.items.data[0]!;
+    item.id = "si_b";
+    item.subscription = other.id;
+    item.price.product = "prod_plus";
+    item.current_period_start += 30;
+    item.current_period_end += shorter ? -30 : 30;
+    time.advance(30000);
+    subscriptions.push(other);
+    invoice.id = "in_b";
+    invoice.parent.subscription_details.subscription = other.id;
+    const line = invoice.lines.data[0]!;
+    Object.assign(line.parent.subscription_item_details, {
+      subscription: other.id,
+      subscription_item: item.id,
+    });
+    line.period = { start: item.current_period_start, end: item.current_period_end };
+    line.pricing.price_details = { product: "prod_plus", price: "price_plus" };
+    if (!shorter) {
+      expect((await send("invoice.paid", invoice)).status).toBe(200);
+      expect((await wallet.balance(id)).available).toBe(60);
+    }
+    sub.status = "canceled";
+    expect((await send("customer.subscription.deleted", sub)).status).toBe(200);
+    if (shorter) expect((await send("invoice.paid", invoice)).status).toBe(200);
+    expect((await readPlan()).plan).toBe("plus");
+    expect((await wallet.balance(id)).available).toBe(30);
+  });
+}
+
+test("a paid change from an access-only plan and a repurchase each grant the new quota once", async () => {
+  const { item, sub, line, invoice, send, wallet, time, id, charges } = await fixture();
+  item.price.product = line.pricing.price_details.product = "prod_basic";
+  invoice.id = "in_basic";
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(0);
+  invoice.billing_reason = "subscription_update";
+  line.parent.subscription_item_details.proration = true;
+  for (const reference of ["in_first", "in_again"]) {
+    time.advance(30000);
+    invoice.id = reference;
+    line.period.start += 30;
+    item.price.product = line.pricing.price_details.product = "prod_pro";
+    expect((await send("customer.subscription.updated", sub)).status).toBe(200);
+    expect((await send("invoice.paid", invoice)).status).toBe(200);
+    await wallet.consume(id, time.operationId(), 10);
+    expect((await send("invoice.paid", invoice)).status).toBe(200);
+    expect((await wallet.balance(id)).available).toBe(50);
+    if (reference === "in_first") {
+      expect((await send("charge.refunded", charges.ch_sub)).status).toBe(200);
+      item.price.product = "prod_basic";
+      await send("customer.subscription.updated", sub);
+    }
+  }
+});
+
+test("future Stripe periods arriving out of order preserve the current balance", async () => {
+  const { invoice, item, line, wallet, time, send, sub, id, reads, readPlan } = await fixture();
+  await send("invoice.paid", invoice);
+  await wallet.consume(id, time.operationId(), 20);
+  const next = item.current_period_end;
+  item.current_period_start = next;
+  item.current_period_end += 2000;
+  await send("customer.subscription.updated", sub);
+  expect((await wallet.balance(id)).available).toBe(40);
+  for (const offset of [2, 0, 1]) {
+    const start = next + offset * 2000;
+    invoice.id = "in_" + offset;
+    line.period = { start, end: start + 2000 };
+    expect((await send("invoice.paid", invoice)).status).toBe(200);
+  }
+  expect((await wallet.balance(id)).available).toBe(40);
+  for (const offset of [1, 2, 3]) {
+    time.advance(2000000);
+    expect((await readPlan()).planExpiresAt).toEqual(new Date((next + offset * 2000) * 1000));
+    expect((await wallet.balance(id)).available).toBe(60);
+    await wallet.consume(id, time.operationId(), 10);
+  }
+  expect(reads()).toBe(5);
+});
+
+test("a same-plan price adjustment does not replenish the allowance", async () => {
+  const { invoice, line, wallet, id, time, send } = await fixture();
+  await send("invoice.paid", invoice);
+  await wallet.consume(id, time.operationId(), 15);
+  invoice.id = "in_price";
+  invoice.billing_reason = "subscription_update";
+  line.parent.subscription_item_details.proration = true;
+  time.advance(30000);
+  line.period.start += 30;
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(45);
+});
+
+test("a paid downgrade takes effect at the next boundary without another provider read", async () => {
+  const { invoice, item, line, send, readPlan, wallet, id, time, reads } = await fixture();
+  await send("invoice.paid", invoice);
+  await wallet.consume(id, time.operationId(), 20);
+  const start = item.current_period_end;
+  invoice.id = "in_downgrade";
+  line.pricing.price_details.product = "prod_plus";
+  line.period = { start, end: start + 2000 };
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect((await readPlan()).plan).toBe("pro");
+  expect((await wallet.balance(id)).available).toBe(40);
+  time.advance(2_000_000);
+  expect((await readPlan()).plan).toBe("plus");
+  expect((await wallet.balance(id)).available).toBe(30);
+  expect(reads()).toBe(2);
+});
+
+for (const reversed of [false, true]) {
+  test("a future Stripe refund leaves the current quota intact, reversed = " + reversed, async () => {
+    const { invoice, item, line, send, plan, wallet, id, time, charges } = await fixture();
+    await send("invoice.paid", { ...invoice, id: "in_current" });
+    await wallet.consume(id, time.operationId(), 15);
+    const start = item.current_period_end;
+    line.period = { start, end: start + 2000 };
+    expect((await send("invoice.paid", invoice)).status).toBe(200);
+    expect((await send("charge.refunded", charges.ch_sub)).status).toBe(200);
+    expect((await send("invoice.paid", invoice)).status).toBe(200);
+    if (reversed) {
+      charges.ch_sub.amount_refunded = 0;
+      expect((await send("refund.failed", { id: "re_sub", charge: "ch_sub" })).status).toBe(200);
+    }
+    expect((await wallet.balance(id)).available).toBe(45);
+    time.advance(2_000_000);
+    expect(await plan()).toBe(reversed ? "pro" : "free");
+    expect((await wallet.balance(id)).available).toBe(reversed ? 60 : 0);
+  });
+}
+
+test("an overlapping Stripe invoice is retained and retried until its dates are confirmed", async () => {
+  const { invoice, item, line, send, sub, wallet, id, time, adapter } = await fixture();
+  await send("invoice.paid", invoice);
+  await wallet.consume(id, time.operationId(), 15);
+  const start = item.current_period_end - 30;
+  invoice.id = "in_overlap";
+  line.period = { start, end: start + 2000 };
+  expect((await send("invoice.paid", invoice)).status).toBe(503);
+  expect(await adapter.count({ model: "billingPayments" })).toBe(2);
+  expect((await wallet.balance(id)).available).toBe(45);
+  item.current_period_start = start;
+  item.current_period_end = line.period.end;
+  expect((await send("customer.subscription.updated", sub)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(45);
+  time.advance(1_970_000);
+  expect((await wallet.balance(id)).available).toBe(60);
+  await wallet.consume(id, time.operationId(), 5);
+  expect((await send("invoice.paid", invoice)).status).toBe(200);
+  expect((await wallet.balance(id)).available).toBe(55);
 });

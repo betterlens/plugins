@@ -37,7 +37,7 @@ async function handle<P extends string>(
         )
       )
         return;
-      if (subscriptions && wallet) return grantInvoice(db, options, event.data.object);
+      if (subscriptions) return grantInvoice(db, options, event.data.object);
       return "ignored";
     }
 

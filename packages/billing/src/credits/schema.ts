@@ -45,12 +45,12 @@ const balanceUnits = {
   type: "number",
   bigint: true,
   required: true,
-  transform: { output: (v: unknown) => signedAmount(Number(v)) },
+  transform: { output: (v: unknown) => (v === undefined ? undefined : signedAmount(Number(v))) },
 } as const;
 
 const units = {
   ...balanceUnits,
-  transform: { output: (v: unknown) => amount(Number(v), true) },
+  transform: { output: (v: unknown) => (v === undefined ? undefined : amount(Number(v), true)) },
 } as const;
 
 // No user foreign key. A claimed allowance survives account deletion.
@@ -60,20 +60,22 @@ export const welcomeSchema = {
   },
 } as const;
 
-export const schema = {
-  billingWallets: {
-    fields: {
-      userId: { ...owner, unique: true },
-      permanentCredits: balanceUnits,
-      periodCredits: balanceUnits,
-      reservedCredits: units,
-      creditsConsumed: { ...units, defaultValue: 0 },
-      requestCount: { ...units, defaultValue: 0 },
-      periodId: { type: "string", required: false },
-      periodExpiresAt: { type: "date", required: false },
-      touchedAt: { type: "date", required: true },
-    },
+export const accountOwner = { ...owner, unique: true } as const;
+const counter = { ...units, defaultValue: 0 } as const;
+const counters = { creditsConsumed: counter, requestCount: counter };
+export const creditFields = {
+  permanentCredits: { ...balanceUnits, defaultValue: 0 },
+  openingCredits: {
+    ...balanceUnits,
+    required: false,
+    transform: { output: (v: unknown) => (v == null ? null : signedAmount(Number(v))) },
   },
+  reservedCredits: counter,
+  ...counters,
+  touchedAt: { type: "date", required: false },
+} as const;
+
+export const usageSchema = {
   billingUsage: {
     fields: {
       userId: owner,
@@ -93,7 +95,34 @@ export const schema = {
       { fields: ["userId", "requestId"] },
     ],
   },
-  billingCreditPayments: {
+} satisfies BetterAuthPlugin["schema"];
+
+export const periodSchema = {
+  billingPeriods: {
+    fields: {
+      userId: owner,
+      periodId: { type: "string", required: true },
+      subscriptionSource: { type: "string", required: false },
+      subscriptionId: { type: "string", required: false },
+      plan: { type: "string", required: false },
+      startsAt: { type: "date", required: true },
+      endsAt: { type: "date", required: true },
+      enabled: { type: "boolean", required: true },
+      quota: {
+        ...units,
+        required: false,
+        transform: { output: (v: unknown) => (v == null ? null : amount(Number(v), true)) },
+      },
+      periodCredits: { ...balanceUnits, defaultValue: 0 },
+      ...counters,
+    },
+    indexes: [
+      { fields: ["userId", "periodId"], unique: true },
+      { fields: ["userId", "endsAt"] },
+      { fields: ["plan", "endsAt"] },
+    ],
+  },
+  billingPayments: {
     fields: {
       // Retain the payment key after deletion so a replay cannot credit a different account.
       userId: {
@@ -107,8 +136,6 @@ export const schema = {
       packId: { type: "string", required: false },
       quantity: { type: "number", required: false },
       purchasedAt: { type: "date", required: false },
-      // A paid period may arrive before the subscription points at it.
-      pending: { type: "boolean", required: true },
       refundAmount: units,
       paymentAmount: units,
       adjustedAt: units,

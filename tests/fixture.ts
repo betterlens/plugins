@@ -88,18 +88,17 @@ async function fixture(teams: boolean) {
     await add("member", "m2", { organizationId: "org", userId: "two", role: "admin" });
     await add("billingAccounts", "pro-account", {
       userId: "one",
-      plan: "pro",
       subscriptionSource: "web",
-      planExpiresAt: days(25),
       subscriptionConflict: "ios",
       stripeCustomerId: "PRIVATE",
     });
     await add("billingAccounts", "checkout-only", { userId: "two", stripeCustomerId: "PRIVATE-two" });
-    await add("billingAccounts", "expired", {
+    await add("billingPeriods", "expired", {
+      periodId: "old", enabled: true, startsAt: days(-30),
       userId: "three",
       plan: "pro",
       subscriptionSource: "web",
-      planExpiresAt: days(-1),
+      endsAt: days(-1),
     });
     await add("billingLicenses", "desktop", {
       userId: "one",
@@ -111,6 +110,9 @@ async function fixture(teams: boolean) {
       cancelAtPeriodEnd: false,
     });
     await wallet.credits.renew("one", { id: "period", amount: 100, expiresAt: days(25) });
+    await adapter.update({
+      model: "billingPeriods", where: [{ field: "userId", value: "one" }], update: { plan: "pro", subscriptionSource: "web" },
+    });
     await wallet.credits.purchase("one", "pack", 50);
     await wallet.credits.reserve("one", Bun.randomUUIDv7(), 3);
   }

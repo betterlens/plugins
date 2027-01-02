@@ -18,9 +18,9 @@ Use the authenticated user's ID. A signed-in client can call `GET /api/auth/bill
 | `android` | Google Play subscriptions |
 | `null` | The effective plan is `free` and `planExpiresAt` is null |
 
-Plan reads, JWT claims and dashboard views use local data. Once access expires they report `free`. A wallet balance check, reservation or spend can recheck an expired subscription with its provider to recover a missed renewal. If verification fails, permanent credits remain available.
+Plan reads, JWT claims, dashboard views and credit operations use local periods. At any instant the active period includes its start and excludes its end. Without a valid period the account is free and can still use permanent credits.
 
-A verified renewal updates access and replaces the monthly allowance immediately, even before the contractual start date. The provider sets the expiry. An effective paid upgrade within the same period adds only the [difference in credits](credits.md#payments-and-refunds). A scheduled plan change grants nothing in advance. See [webhook history](providers.md#webhook-history) for delivery outcomes.
+Billing records a verified renewal as soon as it arrives. The next period becomes usable at its start, without a scheduled job or another provider call. An effective paid plan change closes the previous period and grants the [full new quota](credits.md#payments-and-refunds). A scheduled change leaves current access intact. See [webhook history](providers.md#webhook-history) for delivery outcomes.
 
 ## Web checkout
 

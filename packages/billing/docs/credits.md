@@ -18,7 +18,7 @@ const balance = await wallet.balance(userId);
 
 Here the user started with 100 monthly credits and a 50-credit pack. The reservation already reduced `available`. Spending uses monthly credits first. `periodExpiresAt` is null when there is no active period.
 
-A balance read can release timed-out reservations and check an expired subscription. When initial credits are enabled, the first wallet operation records a hash of the provider and account ID, or the normalized email for password accounts. The claim survives account deletion.
+A balance read can release timed-out reservations without contacting a provider. When initial credits are enabled, the first wallet operation records a hash of the provider and account ID, or the normalized email for password accounts. The claim survives account deletion.
 
 ## Charge a job
 
@@ -61,8 +61,8 @@ The counters start at zero, survive receipt cleanup and reset when the wallet ch
 
 ## Payments and refunds
 
-- A verified first payment or renewal immediately replaces the monthly allowance once, even if the renewal arrives early. Unused monthly credits expire at replacement. The new allowance ends at the provider's expiry. Trials and free months grant no credits. A paid introductory month qualifies.
-- A paid upgrade within the same cycle adds the difference between the new quota and credits already granted for that cycle. Spending 100 of 100 credits and upgrading to 300 leaves 200 available. The original payment and the upgrade have separate references and share a period ID. Reservations and usage counters stay in that period.
+- Each verified paid period carries its own quota and remaining balance. A renewal received early becomes available at its start. The earlier balance is usable until then. Trials and free months grant no credits. A paid introductory month qualifies.
+- An effective paid plan change starts a new period with its full quota. Upgrading from an exhausted 100-credit plan to a 300-credit plan gives 300 credits, including when the provider billed a price adjustment. Held credits can only return to their original period.
 - A paid pack adds its size times the quantity. Duplicate payments and refunds have no further effect. A refund arriving first is applied when its payment arrives.
 - A refund debits the original balance and leaves outstanding reservations unchanged. Available credits can become negative. Partial refunds use the cumulative refunded fraction, rounded down to whole credits. A reversal restores the difference.
 - A monthly balance, including a deficit, stops counting when access to that period ends. Reconfirming the same period does not refill it. A new paid month starts with its full allowance. Permanent balances and deficits carry forward.
@@ -105,6 +105,6 @@ await wallet.purchase(userId, "order_123", 50);
 await wallet.refund(userId, "order_123");
 ~~~
 
-Use `wallet.renew(userId, { id, amount, expiresAt })` for a period with a unique ID and a future expiry date. For provider purchases, [webhooks](providers.md#stripe-webhook) apply payments and refunds automatically.
+Use `wallet.renew(userId, { id, amount, startsAt, expiresAt })` for a period with a unique ID and a future expiry. Omitting `startsAt` starts it immediately. For provider purchases, [webhooks](providers.md#stripe-webhook) apply payments and refunds automatically.
 
 [Back to setup](../README.md)

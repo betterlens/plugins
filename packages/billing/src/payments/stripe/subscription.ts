@@ -48,7 +48,7 @@ export interface InvoicePayment<P> {
   paidPlan: P;
   start: number;
   end: number;
-  upgrade: boolean;
+  change: boolean;
 }
 
 // Read the customer's current subscriptions. A notification can concern a previous subscription.
@@ -73,7 +73,11 @@ export async function subscription<P extends string>(
   const current = open.find((s) => s.id === currentId);
   // A paused or overdue owner cannot be displaced. Never pick a winner by list order.
   if (current && !active.includes(current))
-    return { blocked: "web", conflict: active.length ? "web" : undefined };
+    return {
+      blocked: "web",
+      conflict: active.length ? "web" : undefined,
+      invoice: active.some((s) => s.id === invoice?.subscriptionId) ? invoice : undefined,
+    };
   const sub = current ?? (active.length === 1 ? active[0] : undefined);
   if (!sub)
     return {
@@ -84,42 +88,50 @@ export async function subscription<P extends string>(
   const { item, plan } = planItem(sub, catalog.stripe.products);
   if (!validInterval(item.price.recurring, catalog.allowances[plan]))
     throw new Error("Unexpected Stripe plan interval");
-  let expiresAt = subscriptionExpiry(sub, item);
-  let period = sub.status === "active" ? { id: periodId(sub.id, item.current_period_start) } : undefined;
-  if (invoice && invoice.subscriptionId === sub.id && period && invoice.end > item.current_period_start) {
+  const expiresAt = subscriptionExpiry(sub, item);
+  let startsAt = new Date(item.current_period_start * 1000);
+  let period = { id: periodId(sub.id, item.current_period_start) };
+  const conflict = active.length > 1 ? ("web" as const) : undefined;
+  const separate = invoice && invoice.subscriptionId !== sub.id;
+  if (invoice && !separate && invoice.end > item.current_period_start) {
     if (invoice.itemId !== item.id) throw new Error("Stripe subscription item mismatch");
-    if (invoice.upgrade) {
+    if (invoice.change) {
       if (
         invoice.end !== item.current_period_end ||
         invoice.start < item.current_period_start ||
         invoice.paidPlan !== plan
       )
-        throw new Error("Unconfirmed Stripe upgrade");
-      period = { ...invoice, id: period.id };
+        throw new Error("Unconfirmed Stripe plan change");
+      startsAt = new Date(invoice.start * 1000);
+      period = invoice;
     } else if (invoice.id === period.id) {
       period = invoice;
     } else if (invoice.start >= item.current_period_end) {
-      // Only a contiguous paid cycle can extend access before Stripe updates the subscription.
-      if (invoice.start !== item.current_period_end || invoice.paidPlan !== plan)
-        throw new Error("Unconfirmed Stripe renewal");
-      if (!sub.cancel_at || sub.cancel_at > invoice.start) {
-        expiresAt = new Date(Math.min(invoice.end, sub.cancel_at ?? invoice.end) * 1000);
-        period = invoice;
-      }
+      if (sub.cancel_at && sub.cancel_at <= invoice.start) throw new Error("Unconfirmed Stripe renewal");
+      return {
+        source: "web",
+        subscriptionId: sub.id,
+        conflict,
+        plan: invoice.paidPlan,
+        startsAt: new Date(invoice.start * 1000),
+        expiresAt: new Date(Math.min(invoice.end, sub.cancel_at ?? invoice.end) * 1000),
+        period: invoice,
+      };
+    } else if (invoice.start > item.current_period_start) {
+      // A new cycle overlaps Stripe's current dates. Keep its receipt until Stripe confirms the switch.
+      return { retry: true, invoice };
     }
   }
-  // An expired period alone cannot confirm cancellation of an open subscription.
-  const cycleEnd = sub.cancel_at ? undefined : +expiresAt;
-  const conflict = active.length > 1 ? ("web" as const) : undefined;
-  if (expiresAt <= now()) return { blocked: "web", conflict, cycleEnd };
+  if (expiresAt <= now()) return { blocked: "web", conflict, expiredAt: expiresAt };
   return {
     source: "web",
     subscriptionId: sub.id,
     conflict,
     plan,
+    startsAt,
     expiresAt,
-    cycleEnd,
-    period,
+    period: sub.status === "active" ? period : undefined,
+    invoice: separate && active.some((s) => s.id === invoice.subscriptionId) ? invoice : undefined,
   };
 }
 

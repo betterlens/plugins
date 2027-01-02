@@ -119,7 +119,7 @@ Send events to `POST /api/auth/revenuecat/webhook` with `Authorization: Bearer <
 
 | Events | Effect |
 | --- | --- |
-| `INITIAL_PURCHASE`, `RENEWAL` | Refresh access. A positive price on the current transaction or its matching payment confirms funding. Confirmed renewals apply immediately, including early deliveries. |
+| `INITIAL_PURCHASE`, `RENEWAL` | Record the verified purchase and its effective dates. The allowance becomes available when the period starts. |
 | `EXPIRATION`, `BILLING_ISSUE`, `PRODUCT_CHANGE`, `UNCANCELLATION`, `SUBSCRIPTION_PAUSED`, `SUBSCRIPTION_EXTENDED`, `TEMPORARY_ENTITLEMENT_GRANT` | Refresh the entitlement. Access uses the earlier entitlement or subscription expiry, extended by grace when applicable. |
 | `NON_RENEWING_PURCHASE` | Credit paid packs. Free packs are ignored. An unknown price requires payment confirmation and redelivery. |
 | `CANCELLATION`, `REFUND_REVERSED` | Ordinary cancellation refreshes access. A customer support cancellation, negative price or subscriber refund timestamp indicates a full refund. Billing does not infer a partial amount. |
@@ -137,21 +137,22 @@ The log keeps selected transaction identifiers and timing fields. It excludes re
 
 ## Database
 
-**Upgrading a 0.4.0 database with credits**. Back up the database and pause billing writes. Remove the unique constraint on `billingCreditPayments.periodId` once before running Better Auth migrations. Use the [PostgreSQL](../examples/share-period-postgres.sql) or [SQLite](../examples/share-period-sqlite.sql) script with the default schema. Adapt it if you customized table names, indexes or fields. New databases skip this step. The payment `reference` stays unique.
+**Breaking schema change.** This branch targets fresh databases. Existing installations need a separately verified conversion of accounts, receipts, outstanding holds and balances before rollout. Schema creation alone cannot recover that data.
 
 Apply Better Auth migrations with billing registered. For SQLite, run `db.exec("PRAGMA foreign_keys = ON")` on every connection before migrations or requests. Check that `PRAGMA foreign_keys` returns 1. The application owns this setting.
 
 | Table | Created for | Contents |
 | --- | --- | --- |
 | `billingWebhookEvents` | Stripe or RevenueCat | Delivery time, provider, event, result and selected fields |
-| `billingAccounts` | Subscriptions, licenses or Stripe | Plan, checkout reservation and applicable Stripe identifiers |
-| `billingWallets` | Credits | Monthly, permanent and reserved balances |
+| `billingAccounts` | All configurations | One account per user, permanent credits, reservations, checkout and provider ownership as applicable |
+| `billingPeriods` | Subscriptions or credits | Effective dates, plan, quota, remaining allowance and usage counters |
 | `billingUsage` | Credits | Reservations, consumption and releases |
-| `billingCreditPayments` | Credits | One receipt per payment reference, including its refund adjustments. Several receipts can share a period. |
+| `billingPayments` | Subscriptions or credits | One receipt per payment reference and its cumulative refund adjustments |
+| `billingWelcomeCredits` | Initial credits | Claimed identity hashes |
 | `billingLicenses` | Licenses | One row per recurring subscription with status, expiry, encrypted code and optional device binding |
 
-Subscriptions add indexes on `billingAccounts(plan, userId)` and `billingAccounts(planExpiresAt)`. Run migrations again when enabling features that change the schema. Billing never adds columns to `user`.
+Run migrations again when enabling features that change the schema. Billing never adds columns to `user`.
 
-With foreign keys enforced, deleting a user removes the billing account, licenses, wallet and usage. Credit payment receipts retain their references and clear their user ID. Handle any active provider subscriptions as part of your app's account deletion flow.
+With foreign keys enforced, deleting a user removes the billing account, licenses, periods and usage. Credit payment receipts retain their references and clear their user ID. Handle any active provider subscriptions as part of your app's account deletion flow.
 
 [Back to setup](../README.md)

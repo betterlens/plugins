@@ -3,7 +3,7 @@ import { accountSchema } from "./accounts.js";
 import { catalog, type Catalog, type Plan, type Provider, type Settings } from "./catalog.js";
 import { credits, type CreditOptions, type Credits } from "./credits/index.js";
 import { assertTransactional } from "./credits/balance.js";
-import { schema, welcomeSchema } from "./credits/schema.js";
+import { periodSchema, usageSchema, welcomeSchema } from "./credits/schema.js";
 import { licenseSchema, licenses, type Licenses } from "./licenses/index.js";
 import { plans, type PlanSync, type RegisteredProviders } from "./subscriptions/index.js";
 import { webhookSchema } from "./payments/events.js";
@@ -72,7 +72,8 @@ export function configure<const C extends Settings>(options: BillingOptions<C>) 
     schema: {
       ...accountSchema(config),
       ...webhookSchema,
-      ...(wallet && schema),
+      ...((hasSubscriptions || wallet) && periodSchema),
+      ...(wallet && usageSchema),
       ...(options.credits?.initialCredits ? welcomeSchema : {}),
       ...(licensing && licenseSchema),
     },

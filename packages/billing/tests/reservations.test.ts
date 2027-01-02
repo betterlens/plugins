@@ -31,7 +31,7 @@ test.skipIf(!postgres)(
     const owner = await db.connect();
     try {
       await owner.query("BEGIN");
-      await owner.query('SELECT 1 FROM "billingWallets" WHERE "userId" = $1 FOR UPDATE', [id]);
+      await owner.query('SELECT 1 FROM "billingAccounts" WHERE "userId" = $1 FOR UPDATE', [id]);
       const writes = Promise.allSettled([wallet.refund(id, "sale"), wallet.settle(id, hold, 4)]);
       const deadline = Date.now() + 3000;
       let waiting = 0;
@@ -144,8 +144,11 @@ test("expired holds release on demand, refuse late settlement and prune receipts
 
 test("only positive debits count, grouped per request even when settled concurrently", async () => {
   const { wallet, id, time, adapter } = await fixture();
-  const usage = () => adapter.findOne({ model: "billingWallets", where: [{ field: "userId", value: id }] });
-  const a = time.operationId(), b = time.operationId(), empty = time.operationId(), cancelled = time.operationId();
+  const usage = () => adapter.findOne({ model: "billingAccounts", where: [{ field: "userId", value: id }] });
+  const a = time.operationId(),
+    b = time.operationId(),
+    empty = time.operationId(),
+    cancelled = time.operationId();
   await wallet.reserve(id, a, 2, "reply");
   await wallet.reserve(id, b, 2, "reply");
   await wallet.reserve(id, empty, 1, "reply");
@@ -169,7 +172,14 @@ test("only positive debits count, grouped per request even when settled concurre
 
 test("renewal resets usage once and late settlements stay out of the new period", async () => {
   const { wallet, id, time, adapter } = await fixture();
-  const usage = () => adapter.findOne({ model: "billingWallets", where: [{ field: "userId", value: id }] });
+  const usage = (periodId = "month") =>
+    adapter.findOne({
+      model: "billingPeriods",
+      where: [
+        { field: "userId", value: id },
+        { field: "periodId", value: periodId },
+      ],
+    });
   const period = { id: "month", amount: 10, expiresAt: new Date(+time.now() + 5000) };
   await wallet.consume(id, time.operationId(), 3, "message");
   const hold = time.operationId();
@@ -182,7 +192,7 @@ test("renewal resets usage once and late settlements stay out of the new period"
   await wallet.renew(id, period);
   expect(await usage()).toMatchObject({ creditsConsumed: 6, requestCount: 1 });
   await wallet.renew(id, { ...period, id: "next", expiresAt: new Date(+time.now() + 10000) });
-  expect(await usage()).toMatchObject({ creditsConsumed: 0, requestCount: 0 });
+  expect(await usage("next")).toMatchObject({ creditsConsumed: 0, requestCount: 0 });
 });
 
 /* Operation IDs and receipt retention */

@@ -1,13 +1,16 @@
+import { activeAt, savePeriod, currentPeriod } from "../subscriptions/periods.js";
 import type { DBAdapter, DBTransactionAdapter as Tx } from "better-auth";
 import {
   balance,
   readBalance,
+  lockFunds,
+  assemble,
   walletTransaction,
   withWallet,
   type WalletConfig,
 } from "./balance.js";
 import {
-  activatePeriod,
+  refundPayment,
   payment,
   receiptOwner,
   type PackPurchase,
@@ -63,16 +66,20 @@ export function credits(options: CreditOptions = {}, recurring = false) {
     return result;
   }
 
-  // Provider I/O is only needed before a new spend or balance read, never under a wallet lock.
   async function spend(userId: string, id: string, units: number, direct: boolean, requestId?: string) {
     const key = operationId.parse(id);
     const group = requestId === undefined ? null : identifier(requestId);
-    await config.refreshExpired?.(userId);
     return use(userId, (tx, w, now) => reserve(tx, w, now, key, units, config, direct, group));
+  }
+  function adjust(userId: string, apply: (tx: Tx, now: Date) => Promise<boolean>) {
+    return walletTransaction(database(), async (tx) => {
+      await lockFunds(tx, userId, config);
+      const applied = await apply(tx, config.now());
+      return withWallet(tx, userId, config, (w, now) => ({ applied, ...balance(w, now) }));
+    });
   }
   const commands = {
     async balance(userId: string) {
-      await config.refreshExpired?.(userId);
       return readBalance(database(), userId, config);
     },
     reserve: (userId: string, id: string, units: number, requestId?: string) =>
@@ -87,7 +94,7 @@ export function credits(options: CreditOptions = {}, recurring = false) {
       if (!Number.isFinite(+since)) throw new RangeError("Invalid day range");
       // Gross purchases, including refunded packs. Period credits have no purchase date.
       const rows = await database().findMany<{ quantity: number; amount: number }>({
-        model: "billingCreditPayments",
+        model: "billingPayments",
         where: [
           { field: "userId", value: identifier(userId) },
           { field: "purchasedAt", operator: "gt", value: since },
@@ -105,33 +112,60 @@ export function credits(options: CreditOptions = {}, recurring = false) {
     },
     purchase: (userId: string, reference: string, units: number, pack?: PackPurchase) =>
       use(userId, async (tx, w, now) => {
-        const applied = await payment(tx, w, { reference, amount: units, pack });
-        return { applied, ...balance(w, now) };
+        const grant = await payment(tx, userId, { reference, amount: units, pack });
+        if (grant) w.permanentCredits += grant.credits;
+        return { applied: !!grant, ...balance(w, now) };
       }),
     renew: (userId: string, period: Period) =>
-      use(userId, async (tx, w, now) => {
-        const reference = identifier(period.id);
-        amount(period.amount);
-        if (!Number.isFinite(period.expiresAt.getTime())) throw new TypeError("Invalid expiration");
-        if (period.expiresAt <= now || (w.periodExpiresAt && period.expiresAt < w.periodExpiresAt))
-          return { applied: false, ...balance(w, now) };
-        const applied = await payment(tx, w, { reference, amount: period.amount, periodId: reference });
-        if (applied) await activatePeriod(tx, w, { id: reference, reference, expiresAt: period.expiresAt });
-        return { applied, ...balance(w, now) };
+      adjust(userId, async (tx, now) => {
+        const periodId = identifier(period.id);
+        const startsAt = period.startsAt ?? now;
+        const endsAt = period.expiresAt;
+        const quota = amount(period.amount);
+        if (!Number.isFinite(+startsAt) || !Number.isFinite(+endsAt))
+          throw new TypeError("Invalid expiration");
+        if (endsAt <= now || endsAt <= startsAt) return false;
+        const current = await currentPeriod(tx, userId, now);
+        if (!period.startsAt && current && endsAt < current.endsAt) return false;
+        const grant = await payment(tx, userId, { reference: periodId, amount: quota, periodId });
+        if (!grant) return false;
+        return savePeriod(tx, {
+          userId,
+          periodId,
+          startsAt,
+          endsAt,
+          quota,
+          periodCredits: grant.credits,
+          subscriptionSource: null,
+          subscriptionId: null,
+          plan: null,
+        });
       }),
     refund: (userId: string, refund: string | Refund) =>
-      use(userId, async (tx, w, now) => {
-        const change =
+      adjust(userId, (tx, now) =>
+        refundPayment(
+          tx,
+          userId,
           typeof refund === "string"
             ? { reference: refund, refundAmount: 1, paymentAmount: 1, adjustedAt: +now }
-            : refund;
-        const applied = await payment(tx, w, change);
-        return { applied, ...balance(w, now) };
-      }),
+            : refund,
+          now,
+        ),
+      ),
   };
   return {
     config,
-    project: (row: Parameters<typeof balance>[0]) => balance(row, config.now()),
+    project: {
+      active: () => activeAt(config.now()),
+      balance: (...args: Parameters<typeof assemble>) => {
+        const w = assemble(...args);
+        return {
+          ...balance(w, config.now()),
+          creditsConsumed: w.creditsConsumed,
+          requestCount: w.requestCount,
+        };
+      },
+    },
     commands,
     endpoints: endpoints(commands, options.serviceToken),
     async refundReceipt(userId: string, adjustment: Refund & { existingOnly?: boolean }) {

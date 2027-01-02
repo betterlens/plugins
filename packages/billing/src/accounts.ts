@@ -1,10 +1,10 @@
 import type { BetterAuthPlugin, DBAdapter } from "better-auth";
 import type { Catalog } from "./catalog.js";
-import { CreditError, identifier } from "./credits/schema.js";
+import { accountOwner, creditFields, CreditError, identifier } from "./credits/schema.js";
 import type { Ownership, Platform } from "./subscriptions/ownership.js";
 
 export interface BillingAccount extends Ownership {
-  plan: string;
+  userId: string;
   planRevision: string | null;
   checkoutId: string | null;
   checkoutPlatform: Platform | "license" | null;
@@ -14,28 +14,19 @@ export interface BillingAccount extends Ownership {
 }
 
 /* Each app stores only the fields its catalog uses. */
-export function accountSchema({ names, hasSubscriptions, licenseNames, providers }: Catalog<string>) {
+export function accountSchema({ hasCredits, hasSubscriptions, licenseNames, providers }: Catalog<string>) {
   const stripe = providers.includes("stripe");
   const locked = hasSubscriptions || licenseNames.length > 0;
-  if (!stripe && !locked) return;
+
   const text = { type: "string", required: false } as const;
   const date = { type: "date", required: false } as const;
   const unique = { ...text, unique: true } as const;
   return {
     billingAccounts: {
-      ...(hasSubscriptions && {
-        indexes: [{ fields: ["plan", "userId"] }, { fields: ["planExpiresAt"] }],
-      }),
       fields: {
-        userId: {
-          type: "string",
-          required: true,
-          unique: true,
-          references: { model: "user", field: "id", onDelete: "cascade" },
-        },
+        userId: accountOwner,
+        ...(hasCredits && creditFields),
         ...(hasSubscriptions && {
-          plan: { type: names, required: true, defaultValue: "free" },
-          planExpiresAt: date,
           subscriptionSource: { type: ["web", "ios", "android"] as Platform[], required: false },
           subscriptionId: text,
           subscriptionConflict: text,

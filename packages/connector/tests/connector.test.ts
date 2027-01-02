@@ -296,7 +296,7 @@ test("billing can be disabled and reads never create a wallet or release an expi
     expect(features.credits).toBe(enabled);
     expect(features.waitlist).toBe(true);
     expect((await read()).status).toBe(enabled ? 200 : 404);
-    expect(await adapter.count({ model: "billingWallets" })).toBe(0);
+    expect(await adapter.count({ model: "billingAccounts" })).toBe(0);
     if (!enabled) {
       for (const path of ["billing", "billing/credits", "billing/subscriptions", "billing/licenses"]) {
         expect((await request(base + path, undefined, headers)).status).toBe(404);
@@ -371,11 +371,21 @@ test("mobile-only billing exposes stored plans without a Stripe column, wallet, 
     model: "billingAccounts",
     data: {
       userId: id,
-      plan: "pro",
       subscriptionSource: "ios",
       subscriptionId: "do-not-expose",
       subscriptionConflict: "android",
-      planExpiresAt: new Date(Date.now() + 60000),
+    },
+  });
+  await adapter.create({
+    model: "billingPeriods",
+    data: {
+      userId: id,
+      plan: "pro",
+      periodId: "month",
+      subscriptionSource: "ios",
+      enabled: true,
+      startsAt: new Date(0),
+      endsAt: new Date(Date.now() + 60000),
     },
   });
   expect(await (await request(base + "billing", undefined, headers)).json()).toMatchObject({
@@ -396,7 +406,7 @@ test("mobile-only billing exposes stored plans without a Stripe column, wallet, 
     },
   ]);
   expect((await request(base + "billing/credits", undefined, headers)).status).toBe(404);
-  await adapter.update({ model: "billingAccounts", where, update: { planExpiresAt: new Date(1) } });
+  await adapter.update({ model: "billingPeriods", where, update: { endsAt: new Date(1) } });
   expect(await list()).toEqual({ items: [] });
   expect(await (await request(base + "billing", undefined, headers)).json()).toMatchObject({
     activeSubscriptions: 0,
@@ -515,10 +525,17 @@ test("Stripe customers with only packs, licenses or an open checkout are not sub
   expect(await read("/subscriptions")).toEqual({ items: [] });
   expect((await read("")).activeSubscriptions).toBe(0);
 
-  await adapter.update({
-    model: "billingAccounts",
-    where: [{ field: "userId", value: pack.id }],
-    update: { plan: "pro", subscriptionSource: "web", planExpiresAt: new Date(+time.now() + 60000) },
+  await adapter.create({
+    model: "billingPeriods",
+    data: {
+      userId: pack.id,
+      periodId: "month",
+      enabled: true,
+      startsAt: time.now(),
+      plan: "pro",
+      subscriptionSource: "web",
+      endsAt: new Date(+time.now() + 60000),
+    },
   });
   expect((await read("/subscriptions")).items.map((item: { userId: string }) => item.userId)).toEqual([
     pack.id,
@@ -575,7 +592,7 @@ test("license-only projects show active licenses without payment references or e
   expect((await read(path)).licenses).toEqual([]);
 });
 
-test("billing pages use two bounded reads, including reverse pagination and expired credits", async () => {
+test("billing pages use bounded batch reads, including reverse pagination and expired credits", async () => {
   const bill = billing({
     catalog: {
       subscriptions: {
@@ -592,15 +609,22 @@ test("billing pages use two bounded reads, including reverse pagination and expi
   for (let i = 0; i < 27; i++) {
     const { id: userId } = await user("test" + i + "@example.org");
     await adapter.create({
-      model: "billingAccounts",
-      data: { userId, plan: i % 2 ? "pro" : "plus", planExpiresAt: expiry, subscriptionSource: "ios" },
-    });
-    await adapter.create({
-      model: "billingWallets",
+      model: "billingPeriods",
       data: {
         userId,
-        periodCredits: 100,
-        periodExpiresAt: new Date(1),
+        periodId: "month",
+        enabled: true,
+        startsAt: new Date(0),
+        plan: i % 2 ? "pro" : "plus",
+        endsAt: expiry,
+        subscriptionSource: "ios",
+      },
+    });
+    await adapter.create({
+      model: "billingAccounts",
+      data: {
+        userId,
+        openingCredits: 0,
         permanentCredits: -3,
         reservedCredits: 2,
         touchedAt: new Date(),
@@ -609,8 +633,16 @@ test("billing pages use two bounded reads, including reverse pagination and expi
   }
   const other = await user("expired@example.org");
   await adapter.create({
-    model: "billingAccounts",
-    data: { userId: other.id, plan: "pro", planExpiresAt: new Date(1), subscriptionSource: "ios" },
+    model: "billingPeriods",
+    data: {
+      userId: other.id,
+      periodId: "month",
+      enabled: true,
+      startsAt: new Date(0),
+      plan: "pro",
+      endsAt: new Date(1),
+      subscriptionSource: "ios",
+    },
   });
   const reads = spyOn(adapter, "findMany");
   const single = spyOn(adapter, "findOne");
@@ -620,8 +652,10 @@ test("billing pages use two bounded reads, including reverse pagination and expi
       reads.mockClear();
       const res = await request(base + "billing/" + kind + query, undefined, headers);
       expect(res.status).toBe(200);
-      expect(reads.mock.calls.map(([q]) => q.limit)).toEqual([26, expect.any(Number)]);
-      expect(reads.mock.calls[1]![0].limit).toBeLessThanOrEqual(25);
+      expect(reads.mock.calls.map(([q]) => q.limit)).toEqual(
+        kind === "credits" ? [26, expect.any(Number), expect.any(Number)] : [26, expect.any(Number)],
+      );
+      for (const [query] of reads.mock.calls.slice(1)) expect(query.limit).toBeLessThanOrEqual(25);
       expect(reads.mock.calls[0]![0].offset).toBeUndefined();
       return res.json();
     }

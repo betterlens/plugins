@@ -9,7 +9,11 @@ type Plan = {
   planExpiresAt: Date | null;
 };
 type Credits = { periodCredits: number; permanentCredits: number; reservedCredits: number };
-type Wallet = Credits & { periodId: string | null; periodExpiresAt: Date | null };
+type Usage = { creditsConsumed: number; requestCount: number };
+type Funds = Usage &
+  Owner & { permanentCredits: number; openingCredits: number | null; reservedCredits: number };
+type Period = Usage & Owner & { periodId: string; endsAt: Date; periodCredits: number; quota: number | null };
+type Subscription = Owner & Omit<Plan, "planExpiresAt"> & { endsAt: Date };
 type License = { license: string; status: string; expiresAt: Date };
 const licenseModel = "billingLicenses";
 
@@ -19,24 +23,41 @@ export interface BillingViews {
     project(row: Plan | null): Plan;
     active(): Where;
   };
-  credits?: (row: Wallet) => Credits & { available: number };
+  credits?: {
+    active(): Where;
+    balance(row: Funds, period?: Period | null): Credits & Usage & { available: number };
+  };
   licenses?: {
     project(row: License): License;
     active(): Where;
   };
 }
 
-const accounts = {
-  model: "billingAccounts",
-  select: ["userId", "plan", "planExpiresAt", "subscriptionSource"],
+const periods = {
+  model: "billingPeriods",
+  select: ["userId", "plan", "endsAt", "subscriptionSource"],
 };
 const wallets = {
-  model: "billingWallets",
+  model: "billingAccounts",
   select: [
-    "userId", "periodId", "periodCredits", "permanentCredits", "reservedCredits", "periodExpiresAt",
-    "creditsConsumed", "requestCount",
+    "userId",
+    "openingCredits",
+    "permanentCredits",
+    "reservedCredits",
+    "creditsConsumed",
+    "requestCount",
   ],
 };
+const initialized: Where = [{ field: "touchedAt", operator: "ne", value: null }];
+const allowance = [
+  "userId",
+  "periodId",
+  "periodCredits",
+  "quota",
+  "endsAt",
+  "creditsConsumed",
+  "requestCount",
+];
 
 function plan(account?: Plan) {
   return {
@@ -60,24 +81,37 @@ export async function billingSnapshot(db: Reader, views?: BillingViews, id?: str
   if (!id) {
     return {
       activeSubscriptions: views.subscription
-        ? await db.count({ model: accounts.model, where: views.subscription.active() })
+        ? await db.count({ model: periods.model, where: views.subscription.active() })
         : null,
-      wallets: views.credits ? await db.count({ model: "billingWallets" }) : null,
+      wallets: views.credits ? await db.count({ model: wallets.model, where: initialized }) : null,
     };
   }
   if (!(await db.findOne({ model: "user", where: [{ field: "id", value: id }], select: ["id"] })))
     throw new APIError("NOT_FOUND");
   const where = [{ field: "userId", value: id }];
-  const account = views.subscription
-    ? await db.findOne<Plan & { subscriptionConflict: string | null }>({
-        model: accounts.model,
-        select: [...accounts.select, "subscriptionConflict"],
-        where,
-      })
-    : null;
-  const wallet = views.credits && await db.findOne<Wallet & { creditsConsumed: number; requestCount: number }>({
-    ...wallets, where,
-  });
+  const account =
+    views.subscription &&
+    (await db.findOne<{ subscriptionConflict: string | null }>({
+      model: wallets.model,
+      where,
+      select: ["subscriptionConflict"],
+    }));
+  const access =
+    views.subscription &&
+    (await db.findOne<Subscription>({
+      ...periods,
+      where: [...where, ...views.subscription.active()],
+    }));
+  const funds = views.credits && (await db.findOne<Funds>({ ...wallets, where: [...where, ...initialized] }));
+  const period =
+    funds &&
+    views.credits &&
+    (await db.findOne<Period>({
+      model: periods.model,
+      where: [...where, ...views.credits.active()],
+      select: allowance,
+    }));
+  const wallet = funds && views.credits?.balance(funds, period);
   const active =
     views.licenses &&
     (await db.findMany<Pick<License, "license" | "expiresAt">>({
@@ -87,9 +121,9 @@ export async function billingSnapshot(db: Reader, views?: BillingViews, id?: str
       limit: profileLimit + 1,
     }));
   return {
-    ...plan(views.subscription?.project(account)),
+    ...plan(views.subscription?.project(access ? { ...access, planExpiresAt: access.endsAt } : null)),
     conflict: account?.subscriptionConflict ?? null,
-    credits: wallet && views.credits ? credits(views.credits(wallet)) : null,
+    credits: wallet ? credits(wallet) : null,
     usage: wallet ? { consumed: wallet.creditsConsumed, requests: wallet.requestCount } : undefined,
     licenses:
       active && active.length <= profileLimit
@@ -150,22 +184,37 @@ async function page<T extends Owner>(db: Reader, q: Page, rows: T[]) {
 
 export async function subscriptions(db: Reader, views: BillingViews | undefined, q: Page) {
   if (!views?.subscription) throw new APIError("NOT_FOUND");
-  const rows = await db.findMany<Plan & Owner>({ ...accounts, ...range(q, views.subscription.active()) });
+  const rows = await db.findMany<Subscription>({ ...periods, ...range(q, views.subscription.active()) });
   return page(
     db,
     q,
-    rows.map((row) => ({ userId: row.userId, ...plan(row) })),
+    rows.map((row) => ({ userId: row.userId, ...plan({ ...row, planExpiresAt: row.endsAt }) })),
   );
 }
 
 export async function balances(db: Reader, views: BillingViews | undefined, q: Page) {
   const project = views?.credits;
   if (!project) throw new APIError("NOT_FOUND");
-  const rows = await db.findMany<Wallet & Owner>({ ...wallets, ...range(q) });
+  const rows = await db.findMany<Funds>({ ...wallets, ...range(q, initialized) });
+  const ids = rows.slice(0, pageSize).map((row) => row.userId);
+  const periodsByUser = new Map(
+    (ids.length
+      ? await db.findMany<Period>({
+          model: periods.model,
+          select: allowance,
+          limit: ids.length,
+          where: [{ field: "userId", operator: "in", value: ids }, ...project.active()],
+        })
+      : []
+    ).map((period) => [period.userId, period]),
+  );
   return page(
     db,
     q,
-    rows.map((row) => ({ userId: row.userId, credits: credits(project(row)) })),
+    rows.map((row) => ({
+      userId: row.userId,
+      credits: credits(project.balance(row, periodsByUser.get(row.userId))),
+    })),
   );
 }
 

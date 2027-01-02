@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Billing 0.5.0** applies verified paid renewals immediately. A paid upgrade within a cycle adds the difference in credits. Each payment remains independently refundable. Follow the [database upgrade steps](packages/billing/docs/providers.md#database) for shared periods and the 90-day webhook log.
+- **Billing and Connector** use a new [database schema](packages/billing/docs/providers.md#database). Verified renewals take effect at their contractual start. Paid plan changes grant a full quota. Reads use local periods. The webhook log retains 90 days of deliveries.
 
 ## 0.6.0
 

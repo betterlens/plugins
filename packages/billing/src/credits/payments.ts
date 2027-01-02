@@ -1,9 +1,12 @@
+import { accountKey } from "../accounts.js";
+import { periodKey, type StoredPeriod } from "../subscriptions/periods.js";
 import type { DBTransactionAdapter as Tx } from "better-auth";
-import { amount, CreditError, identifier, type Wallet } from "./schema.js";
+import { amount, CreditError, identifier } from "./schema.js";
 
 export interface Period {
   id: string;
   amount: number;
+  startsAt?: Date;
   expiresAt: Date;
 }
 
@@ -18,14 +21,13 @@ export interface Refund {
 interface Receipt extends Refund {
   userId: string | null;
   periodId: string | null;
-  pending: boolean;
   amount: number;
 }
 
 // A refund belongs to the original receipt, even if the provider now reports another account.
 export async function receiptOwner(db: Tx, adjustment: Refund, fallback?: string) {
   const receipt = await db.findOne<{ userId: string | null }>({
-    model: "billingCreditPayments",
+    model: "billingPayments",
     where: [{ field: "reference", value: identifier(adjustment.reference) }],
   });
   return receipt ? receipt.userId : fallback;
@@ -40,132 +42,97 @@ export interface PackPurchase {
 interface Purchase {
   pack?: PackPurchase;
   reference: string;
-  amount: number | null;
+  amount: number;
   periodId?: string;
   ifClaimed?: "access-only";
-  upgrade?: boolean;
 }
 
 function refunded(credit: number, payment: Pick<Refund, "refundAmount" | "paymentAmount">) {
   return Number((BigInt(credit) * BigInt(payment.refundAmount)) / BigInt(payment.paymentAmount));
 }
 
-/*
- * Apply purchases and refunds to a single receipt, in either arrival order.
- * A refund that arrives first records the adjustment without debiting the wallet.
- */
-export async function payment(tx: Tx, w: Wallet, change: Purchase | Refund) {
-  const reference = identifier(change.reference);
+/* Each reference funds one pack or period, including when a refund arrives first. */
+const model = "billingPayments";
+export async function payment(tx: Tx, userId: string, purchase: Purchase) {
+  const reference = identifier(purchase.reference);
   const where = [{ field: "reference", value: reference }];
-  const old = await tx.findOne<Receipt>({ model: "billingCreditPayments", where });
-  if (old && old.userId !== w.userId) {
-    if ("ifClaimed" in change && change.ifClaimed === "access-only") return false;
+  const old = await tx.findOne<Receipt>({ model, where });
+  if (old && old.userId !== userId) {
+    if (purchase.ifClaimed) return false;
     throw new CreditError("CONFLICT");
   }
-  const receipt = old ?? {
-    amount: 0,
-    pending: false,
-    periodId: null,
-    refundAmount: 0,
-    paymentAmount: 1,
-    adjustedAt: 0,
-  };
-
-  const pack = "pack" in change ? change.pack : undefined;
-  let applied = true;
-  if ("refundAmount" in change) {
-    const { refundAmount, paymentAmount, adjustedAt } = change;
-    if (amount(refundAmount, true) > amount(paymentAmount)) throw new RangeError("Invalid refund");
-    if (amount(adjustedAt, true) < receipt.adjustedAt) return false;
-    applied = !old || receipt.refundAmount !== refundAmount || receipt.paymentAmount !== paymentAmount;
-    if (!applied && receipt.adjustedAt === adjustedAt) return false;
-    // Apply only the change in the cumulative refund, even if the balance goes negative.
-    const delta = refunded(receipt.amount, change) - refunded(receipt.amount, receipt);
-    if (!receipt.periodId) w.permanentCredits -= delta;
-    else if (!receipt.pending && receipt.periodId === w.periodId) w.periodCredits -= delta;
-    Object.assign(receipt, { refundAmount, paymentAmount, adjustedAt });
-  } else {
-    const periodId = change.periodId === undefined ? null : identifier(change.periodId);
-    // A verified payment can precede the subscriber lookup that determines its allowance.
-    const units = change.amount === null && periodId ? 0 : amount(change.amount ?? 0);
-    if (receipt.amount || receipt.periodId) {
-      // An upgrade was settled for the difference against the original cycle.
-      if (receipt.periodId && periodId && !receipt.pending && (change.ifClaimed || change.upgrade))
-        return false;
-      if (receipt.periodId !== periodId || (units && receipt.amount && receipt.amount !== units))
-        throw new CreditError("CONFLICT");
-      return false;
-    }
-    receipt.amount = units;
-    receipt.periodId = periodId;
-    receipt.pending = periodId !== null;
-    if (!periodId) w.permanentCredits += units - refunded(units, receipt);
+  const periodId = purchase.periodId ? identifier(purchase.periodId) : null;
+  const units = amount(purchase.amount, !!periodId);
+  if (old && (old.amount || old.periodId)) {
+    if (old.periodId !== periodId || (old.amount !== units && !purchase.ifClaimed))
+      throw new CreditError("CONFLICT");
+    return false;
   }
-  if (old) {
-    const { amount, pending, periodId, refundAmount, paymentAmount, adjustedAt } = receipt;
-    await tx.update({
-      model: "billingCreditPayments",
-      where,
-      update: { amount, pending, periodId, refundAmount, paymentAmount, adjustedAt, ...pack },
-    });
-  } else
+  const data = { amount: units, periodId, ...purchase.pack };
+  if (old) await tx.update({ model, where, update: data });
+  else
     await tx.create({
-      model: "billingCreditPayments",
-      data: { ...receipt, ...pack, reference, userId: w.userId },
+      model,
+      data: { ...data, reference, userId, refundAmount: 0, paymentAmount: 1, adjustedAt: 0 },
     });
-  return applied;
+  return { credits: units - (old ? refunded(units, old) : 0) };
 }
 
-/*
- * Each payment is settled once by reference. A paid upgrade shares the current
- * cycle so spending, reservations and refunds keep their original period ID.
- */
-export async function activatePeriod(
-  tx: Tx,
-  w: Wallet,
-  period?: Pick<Period, "id" | "expiresAt"> & { reference?: string; planUnits?: number; upgrade?: boolean },
-) {
-  const previous = w.periodExpiresAt;
-  w.periodExpiresAt = null;
-  if (!period) return false;
-  if (!period.upgrade && period.id === w.periodId) {
-    w.periodExpiresAt = period.expiresAt;
-    return false;
-  }
+export async function periodReceipt(tx: Tx, userId: string, periodId: string) {
+  const receipt = await tx.findOne<Receipt>({ model, where: periodKey(userId, periodId) });
+  if (!receipt) return null;
+  return {
+    quota: receipt.amount,
+    periodCredits: receipt.amount - refunded(receipt.amount, receipt),
+    refunded: receipt.refundAmount === receipt.paymentAmount,
+  };
+}
 
-  const model = "billingCreditPayments";
-  const user = { field: "userId", value: w.userId };
-  // A subscription update can confirm a payment received before activation.
-  const where = period.reference
-    ? [user, { field: "reference", value: period.reference }]
-    : [user, { field: "periodId", value: identifier(period.id) }, { field: "pending", value: true }];
-  const receipt = await tx.findOne<Receipt>({ model, where });
-  if (!receipt?.pending) {
-    if (period.upgrade || (receipt?.periodId && receipt.periodId === w.periodId))
-      w.periodExpiresAt = period.expiresAt;
-    return false;
-  }
-
-  if (receipt.periodId !== period.id) throw new CreditError("CONFLICT");
-  let units = receipt.amount || period.planUnits || 0;
-  if (period.upgrade) {
-    if (!w.periodId || previous?.getTime() !== +period.expiresAt) throw new CreditError("CONFLICT");
-    const paid = await tx.findMany<Receipt>({
+/* Adjust the original period, even when it is still in the future or already closed. */
+export async function refundPayment(tx: Tx, userId: string, change: Refund, now: Date) {
+  const { reference, paymentAmount, refundAmount, adjustedAt } = change;
+  const where = [{ field: "reference", value: identifier(reference) }];
+  if (amount(refundAmount, true) > amount(paymentAmount)) throw new RangeError("Invalid refund");
+  amount(adjustedAt, true);
+  const old = await tx.findOne<Receipt>({ model, where });
+  if (!old) {
+    await tx.create({
       model,
-      where: [user, { field: "periodId", value: w.periodId }, { field: "pending", value: false }],
-      limit: Number.MAX_SAFE_INTEGER,
+      data: { userId, reference, amount: 0, paymentAmount, refundAmount, adjustedAt },
     });
-    units = Math.max(0, units - paid.reduce((sum, row) => sum + row.amount, 0));
-    w.periodCredits += units - refunded(units, receipt);
-  } else {
-    w.periodId = period.id;
-    w.periodCredits = units - refunded(units, receipt);
+    return true;
   }
-  await tx.update({
-    model,
-    where: [{ field: "reference", value: receipt.reference }],
-    update: { pending: false, amount: units, periodId: w.periodId },
-  });
-  w.periodExpiresAt = period.expiresAt;
-  return true;
+  if (old.userId !== userId) throw new CreditError("CONFLICT");
+  if (adjustedAt < old.adjustedAt) return false;
+  const changed = old.refundAmount !== refundAmount || old.paymentAmount !== paymentAmount;
+  if (!changed && adjustedAt === old.adjustedAt) return false;
+  await tx.update({ model, where, update: { paymentAmount, refundAmount, adjustedAt } });
+  const delta = refunded(old.amount, change) - refunded(old.amount, old);
+  if (old.periodId) {
+    const where = periodKey(userId, old.periodId);
+    const row = await tx.findOne<StoredPeriod>({ model: "billingPeriods", where });
+    if (row && row.quota != null && (row.quota || !old.amount)) {
+      // Only a refund can disable a future grant before its start.
+      const future = row.startsAt > now;
+      const revoke = refundAmount === paymentAmount && (future || reference.startsWith("rc:"));
+      const restore = future && old.refundAmount === old.paymentAmount && refundAmount < paymentAmount;
+      await tx.update({
+        model: "billingPeriods",
+        where,
+        update: {
+          periodCredits: row.periodCredits - delta,
+          ...((revoke || restore) && { enabled: restore }),
+        },
+      });
+    }
+  } else if (delta) {
+    const where = accountKey(userId);
+    const account = await tx.findOne<{ permanentCredits: number }>({ model: "billingAccounts", where });
+    await tx.update({
+      model: "billingAccounts",
+      where,
+      update: { permanentCredits: account!.permanentCredits - delta },
+    });
+  }
+  return changed;
 }

@@ -1,3 +1,4 @@
+import { currentPeriod } from "../subscriptions/periods.js";
 import type { DBAdapter } from "better-auth";
 import { APIError, createAuthEndpoint, sensitiveSessionMiddleware } from "better-auth/api";
 import { z } from "zod";
@@ -67,8 +68,8 @@ export function checkouts(database: () => DBAdapter, now: () => Date, providers:
     });
   }
 
-  function assertFree(account: Account) {
-    if (account.subscriptionSource && account.planExpiresAt && account.planExpiresAt > now())
+  async function assertFree(account: Account) {
+    if (account.subscriptionSource && (await currentPeriod(database(), account.userId, now())))
       throw existingSubscription(account.subscriptionSource, true);
     if (!account.subscriptionSource && account.subscriptionConflict)
       throw new APIError("CONFLICT", {
@@ -101,7 +102,7 @@ export function checkouts(database: () => DBAdapter, now: () => Date, providers:
   async function verify(userId: string, id: string, license: boolean) {
     if (!license) await refreshAll(userId, true);
     const latest = await load(userId);
-    if (!license) assertFree(latest);
+    if (!license) await assertFree(latest);
     if (latest.checkoutId !== id || !latest.checkoutExpiresAt || latest.checkoutExpiresAt <= now())
       throw blocked(latest);
   }
@@ -121,7 +122,7 @@ export function checkouts(database: () => DBAdapter, now: () => Date, providers:
    */
   async function onActivation(userId: string, source: Platform, conflict?: Platform) {
     const account = await load(userId);
-    if (!account.checkoutId || !account.planExpiresAt || account.planExpiresAt <= now()) return;
+    if (!account.checkoutId) return;
     if (account.checkoutPlatform === "web") {
       if (account.stripeCheckoutSessionId) {
         const status = await webSession(account);
@@ -143,7 +144,7 @@ export function checkouts(database: () => DBAdapter, now: () => Date, providers:
         });
       }
       await providers.stripe!.refresh(userId);
-      assertFree(await load(userId));
+      await assertFree(await load(userId));
       throw existingSubscription("web");
     }
     if (result !== "closed") {
@@ -165,7 +166,7 @@ export function checkouts(database: () => DBAdapter, now: () => Date, providers:
     if (!providers[platform === "license" ? "stripe" : providerFor(platform)])
       throw new APIError("BAD_REQUEST");
     let account = await ensureAccount(database(), userId);
-    if (!license) assertFree(account);
+    if (!license) await assertFree(account);
 
     if (account.checkoutId) {
       const waiting = account.checkoutExpiresAt && account.checkoutExpiresAt > now();
@@ -176,7 +177,7 @@ export function checkouts(database: () => DBAdapter, now: () => Date, providers:
         if (session) return session;
         // The expiry webhook may have cleared the attempt before Stripe answered.
         account = await load(userId);
-        if (!license) assertFree(account);
+        if (!license) await assertFree(account);
         if (account.checkoutId) throw blocked(account);
       }
     }
@@ -200,7 +201,7 @@ export function checkouts(database: () => DBAdapter, now: () => Date, providers:
     });
     if (changed !== 1) {
       const latest = await load(userId);
-      if (!license) assertFree(latest);
+      if (!license) await assertFree(latest);
       throw blocked(latest);
     }
 
@@ -253,7 +254,7 @@ export function checkouts(database: () => DBAdapter, now: () => Date, providers:
           ...(license
             ? []
             : [
-                { field: "planExpiresAt", value: null },
+                { field: "subscriptionSource", value: null },
                 { field: "subscriptionConflict", value: null },
               ]),
           { field: "checkoutExpiresAt", operator: "gt", value: now() },

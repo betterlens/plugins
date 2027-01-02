@@ -90,12 +90,11 @@ function otherPurchase(
   }
 }
 
-export interface Purchase {
+export interface Purchase<P extends string> {
   id: string;
-  plan?: string;
+  plan?: P;
   renewal: boolean;
   store: string;
-  credits: boolean;
   starts?: number;
   expires?: number;
 }
@@ -107,7 +106,7 @@ export interface Purchase {
 export async function subscriber<P extends string>(
   options: RevenueCatOptions<P>,
   appUserId: string,
-  purchase?: Purchase,
+  purchase?: Purchase<P>,
   protectLive = false,
   testEvent = false,
   currentId: string | null = null,
@@ -124,9 +123,11 @@ export async function subscriber<P extends string>(
   } = options.catalog;
   const now = +options.now();
   const expected = purchase?.plan && (!purchase.expires || purchase.expires > now);
-  const pending = purchase?.credits ? purchase.id : undefined;
+  const invoice = purchase?.plan
+    ? { id: purchase.id, paidPlan: purchase.plan, ifClaimed: "access-only" as const }
+    : undefined;
   if (!Object.hasOwn(subscriber.entitlements, entitlementId))
-    return expected ? { retry: true, pending } : null;
+    return expected ? { retry: true, invoice } : null;
   const access = entitlement.parse(subscriber.entitlements[entitlementId]);
   // The v1 response keys subscriptions by product, with the base plan in a separate field.
   const product = access.product_identifier;
@@ -138,7 +139,7 @@ export async function subscriber<P extends string>(
   if (testAccess) {
     if (!current.is_sandbox || current.store !== "app_store")
       throw new Error("Unexpected RevenueCat environment");
-    if (expected) return { retry: true, pending };
+    if (expected) return { retry: true, invoice };
     if (protectLive) return { ignored: true };
     if (current.refunded_at) return null;
   }
@@ -160,7 +161,8 @@ export async function subscriber<P extends string>(
       purchase.store === current.store &&
       plan &&
       purchase.plan === plan &&
-      purchase.starts === +current.expires_date &&
+      purchase.starts &&
+      purchase.starts >= +current.expires_date &&
       purchase.expires &&
       purchase.expires > purchase.starts &&
       !current.refunded_at &&
@@ -171,11 +173,11 @@ export async function subscriber<P extends string>(
         subscriptionId: purchase.id,
         plan,
         expiresAt: new Date(purchase.expires),
-        cycleEnd: purchase.expires,
+        startsAt: new Date(purchase.starts),
         period: { id: purchase.id, reference: purchase.id, paidPlan: plan, ifClaimed: "access-only" },
       };
     }
-    return { retry: true, pending };
+    return { retry: true, invoice };
   }
   if (expected && id === purchase.id && purchase.plan !== plan)
     throw new Error("RevenueCat product mismatch");
@@ -185,31 +187,35 @@ export async function subscriber<P extends string>(
       paymentAmount: 1,
       refundAmount: 1,
       adjustedAt: +current.refunded_at,
-      existingOnly: !plan || !options.subscriptions!.hasCredits(plan),
+      existingOnly: !plan,
     };
-    if (!future || !plan) return { refund };
-    if (currentId !== id) return { ignored: true, refund };
-    // Undo an early extension without revoking the time already paid for.
-    return { source, subscriptionId: id, plan, expiresAt: current.purchase_date!, refund };
+    return { refund };
   }
   if (future && currentId !== id && !testEvent && !(purchase?.renewal && purchase.id === id))
-    return expected ? { retry: true, pending } : { ignored: true };
+    return expected ? { retry: true, invoice } : { ignored: true };
   if (!plan) throw new Error("Unmapped RevenueCat product");
+  if (
+    current.purchase_date &&
+    access.expires_date &&
+    access.expires_date <= current.purchase_date &&
+    current.expires_date > current.purchase_date
+  )
+    return { retry: true, invoice };
   const end =
     access.expires_date && access.expires_date < current.expires_date
       ? access.expires_date
       : current.expires_date;
   const grace = access.grace_period_expires_date ?? current.grace_period_expires_date;
   const expiresAt = grace && grace > end ? grace : end;
-  if (expected && id === purchase.id && expiresAt.getTime() <= now) return { retry: true, pending };
+  if (expected && id === purchase.id && expiresAt.getTime() <= now) return { retry: true, invoice };
   const subscription = {
     source,
     subscriptionId: id,
     plan,
     expiresAt,
-    cycleEnd: currentId === id ? undefined : +expiresAt,
+    startsAt: current.purchase_date,
     conflict: other && platform(other.store),
-    pending: matchesOther ? pending : undefined,
+    invoice: matchesOther ? invoice : undefined,
   };
   if (testAccess) return subscription;
   if (current.period_type === "trial" || current.period_type === "promotional" || current.price?.amount === 0)

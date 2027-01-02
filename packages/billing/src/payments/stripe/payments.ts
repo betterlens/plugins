@@ -14,10 +14,7 @@ import {
 } from "./subscription.js";
 
 /* Prefer a full cycle over any adjustments bundled into the same invoice. */
-async function paidPeriod<P extends string>(
-  { client, subscriptions, catalog }: StripeOptions<P>,
-  invoice: Stripe.Invoice,
-) {
+async function paidPeriod<P extends string>({ client, catalog }: StripeOptions<P>, invoice: Stripe.Invoice) {
   if (invoice.status !== "paid" || !(invoice.amount_paid > 0)) return;
   const sub = stripeId(invoice.parent?.subscription_details?.subscription);
   // Standalone invoices have a null parent. Older webhook formats omit the field.
@@ -39,19 +36,19 @@ async function paidPeriod<P extends string>(
       throw new Error("Incomplete Stripe subscription line");
     if (details.subscription && details.subscription !== sub) throw new Error("Stripe invoice mismatch");
     const plan = catalog.stripe.products[product];
-    if (!plan || !subscriptions?.hasCredits(plan) || !positiveLine(line)) continue;
+    if (!plan || !positiveLine(line)) continue;
     const { start, end } = line.period;
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end <= start)
       throw new Error("Invalid Stripe invoice period");
     const purchase = {
-      id: periodId(sub, start),
+      id: details.proration ? "stripe:" + invoice.id : periodId(sub, start),
       subscriptionId: sub,
       itemId: details.subscription_item,
       paidPlan: plan,
       reference: "stripe:" + invoice.id,
       start,
       end,
-      upgrade: details.proration,
+      change: details.proration,
     };
     if (details.proration) {
       if (invoice.billing_reason !== "subscription_update") continue;
@@ -78,11 +75,10 @@ export async function grantInvoice<P extends string>(
     if (state || payment.end * 1000 <= +options.now()) return state;
     // A replay after cancellation is final. A new invoice without a visible subscription must retry.
     const settled = await db.findOne({
-      model: "billingCreditPayments",
+      model: "billingPeriods",
       where: [
-        { field: "reference", value: payment.reference },
+        { field: "periodId", value: payment.id },
         { field: "userId", value: userId },
-        { field: "pending", value: false },
       ],
     });
     return settled ? null : { retry: true, invoice: payment };

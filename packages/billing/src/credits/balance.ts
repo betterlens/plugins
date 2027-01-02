@@ -1,6 +1,8 @@
+import { currentPeriod, periodKey, type StoredPeriod } from "../subscriptions/periods.js";
+import { accountKey } from "../accounts.js";
 import { createHash } from "node:crypto";
 import type { DBAdapter, DBTransactionAdapter as Tx } from "better-auth";
-import { amount, CreditError, identifier, signedAmount, type Reservation, type Wallet } from "./schema.js";
+import { amount, CreditError, signedAmount, type Reservation, type Wallet } from "./schema.js";
 
 export function assertTransactional(adapter: DBAdapter) {
   if (
@@ -17,7 +19,6 @@ export interface WalletConfig {
   idempotencyMs: number;
   reservationTimeoutMs: number;
   now: () => Date;
-  refreshExpired?: (userId: string) => Promise<void>;
 }
 
 type StoredBalance = Pick<
@@ -43,9 +44,21 @@ export function balance(w: StoredBalance, now: Date) {
 }
 
 /* Return unused credits to the balances that funded the reservation. */
-export function giveBack(w: Wallet, r: Reservation, used: number) {
+export async function giveBack(tx: Tx, w: Wallet, r: Reservation, used: number) {
   w.reservedCredits -= r.periodReserved + r.permanentReserved;
-  if (r.periodId === w.periodId) w.periodCredits += Math.max(0, r.periodReserved - used);
+  const unused = Math.max(0, r.periodReserved - used);
+  if (r.periodId === w.periodId) w.periodCredits += unused;
+  else if (r.periodId && unused) {
+    // Suspended access may resume. Only its original period can recover this hold.
+    const where = periodKey(w.userId, r.periodId);
+    const original = await tx.findOne<StoredPeriod>({ model: "billingPeriods", where });
+    if (original?.quota)
+      await tx.update({
+        model: "billingPeriods",
+        where,
+        update: { periodCredits: original.periodCredits + unused },
+      });
+  }
   w.permanentCredits += r.permanentReserved - Math.max(0, used - r.periodReserved);
 }
 
@@ -61,7 +74,10 @@ function overdue(userId: string, now: Date) {
 async function claimWelcome(db: Tx, userId: string, email: string) {
   const accounts = await db.findMany<{ providerId: string; accountId: string }>({
     model: "account",
-    where: [{ field: "userId", value: userId }, { field: "providerId", operator: "ne", value: "credential" }],
+    where: [
+      { field: "userId", value: userId },
+      { field: "providerId", operator: "ne", value: "credential" },
+    ],
     select: ["providerId", "accountId"],
   });
   const identities = accounts.map(({ providerId, accountId }) => providerId + ":" + accountId);
@@ -70,47 +86,69 @@ async function claimWelcome(db: Tx, userId: string, email: string) {
   for (const identity of identities.sort()) {
     const identityHash = createHash("sha256").update(identity).digest("hex");
     const model = "billingWelcomeCredits";
-    if (await db.findOne({ model, where: [{ field: "identityHash", value: identityHash }] })) eligible = false;
+    if (await db.findOne({ model, where: [{ field: "identityHash", value: identityHash }] }))
+      eligible = false;
     else await db.create({ model, data: { identityHash } });
   }
   return eligible;
 }
 
-async function openingBalance(db: Tx, userId: string, config: WalletConfig): Promise<Wallet> {
+export interface Funds {
+  userId: string;
+  openingCredits: number | null;
+  permanentCredits: number;
+  reservedCredits: number;
+  creditsConsumed: number;
+  requestCount: number;
+}
+
+export function assemble(
+  account: Funds,
+  period?: Pick<
+    StoredPeriod,
+    "quota" | "periodId" | "endsAt" | "periodCredits" | "creditsConsumed" | "requestCount"
+  > | null,
+): Wallet {
+  const funded = period?.quota != null ? period : null;
+  return {
+    userId: account.userId,
+    permanentCredits: account.permanentCredits,
+    reservedCredits: account.reservedCredits,
+    periodId: funded?.periodId ?? null,
+    periodExpiresAt: funded?.endsAt ?? null,
+    periodCredits: funded?.periodCredits ?? account.openingCredits ?? 0,
+    creditsConsumed: funded?.creditsConsumed ?? account.creditsConsumed,
+    requestCount: funded?.requestCount ?? account.requestCount,
+  };
+}
+
+async function initialFunds(db: Tx, userId: string, config: WalletConfig) {
   const owner = await db.findOne<{ email: string }>({
-    model: "user", where: [{ field: "id", value: userId }], select: ["email"],
+    model: "user",
+    where: [{ field: "id", value: userId }],
+    select: ["email"],
   });
   if (!owner) throw new CreditError("UNKNOWN_USER");
-  const opening = config.initialCredits && await claimWelcome(db, userId, owner.email) ? config.initialCredits : 0;
+  const opening =
+    config.initialCredits && (await claimWelcome(db, userId, owner.email)) ? config.initialCredits : 0;
   return {
     userId,
-    periodId: null,
-    periodExpiresAt: null,
+    openingCredits: config.recurring ? opening : 0,
     permanentCredits: config.recurring ? 0 : opening,
-    periodCredits: config.recurring ? opening : 0,
     reservedCredits: 0,
     creditsConsumed: 0,
     requestCount: 0,
   };
 }
 
-async function storedBalance(db: DBAdapter, userId: string, now: Date) {
-  const row = await db.findOne<StoredBalance>({
-    model: "billingWallets",
-    where: [{ field: "userId", value: identifier(userId) }],
-    select: ["periodId", "periodCredits", "permanentCredits", "reservedCredits", "periodExpiresAt"],
-  });
-  return row ? balance(row, now) : null;
-}
-
 export async function readBalance(db: DBAdapter, userId: string, config: WalletConfig) {
-  identifier(userId);
   const now = config.now();
-  // Check for overdue holds first. A concurrent release can only make the subsequent wallet read newer.
-  if (!(await db.findOne({ model: "billingUsage", where: overdue(userId, now) }))) {
-    const stored = await storedBalance(db, userId, now);
-    if (stored) return stored;
-    if (!config.initialCredits) return balance(await openingBalance(db, userId, config), now);
+  const due = await db.findOne({ model: "billingUsage", where: overdue(userId, now) });
+  const account = await db.findOne<Funds>({ model: "billingAccounts", where: accountKey(userId) });
+  if (!account && !config.initialCredits)
+    return balance(assemble(await initialFunds(db, userId, config)), now);
+  if (!due && account && account.openingCredits != null) {
+    return balance(assemble(account, await currentPeriod(db, userId, now)), now);
   }
   return walletTransaction(db, (tx) => withWallet(tx, userId, config, balance));
 }
@@ -120,7 +158,7 @@ async function expire(tx: Tx, w: Wallet, now: Date) {
   for (;;) {
     const rows = await tx.findMany<Reservation>({ model: "billingUsage", where, limit: 100 });
     if (!rows.length) break;
-    for (const r of rows) giveBack(w, r, 0);
+    for (const r of rows) await giveBack(tx, w, r, 0);
     await tx.updateMany({
       model: "billingUsage",
       where: [...where, { field: "operationId", operator: "in", value: rows.map((r) => r.operationId) }],
@@ -130,7 +168,7 @@ async function expire(tx: Tx, w: Wallet, now: Date) {
   }
 }
 
-/* Concurrent first writes can race on the unique wallet owner in PostgreSQL.
+/* Concurrent first writes can race on the unique account owner in PostgreSQL.
  * Retry the rolled-back transaction once. Provider calls stay outside this boundary. */
 export async function walletTransaction<T>(db: DBAdapter, run: (tx: Tx) => Promise<T>) {
   try {
@@ -141,11 +179,23 @@ export async function walletTransaction<T>(db: DBAdapter, run: (tx: Tx) => Promi
       !("code" in error) ||
       error.code !== "23505" ||
       !("table" in error) ||
-      (error.table !== "billingWallets" && error.table !== "billingWelcomeCredits")
+      (error.table !== "billingAccounts" && error.table !== "billingWelcomeCredits")
     )
       throw error;
     return db.transaction(run);
   }
+}
+
+/* Serialize all credit writes on the account, including first use after checkout. */
+export async function lockFunds(tx: Tx, userId: string, config: WalletConfig) {
+  const where = accountKey(userId);
+  const touchedAt = config.now();
+  const account = await tx.update<Funds>({ model: "billingAccounts", where, update: { touchedAt } });
+  if (account && account.openingCredits != null) return account;
+  const funds = await initialFunds(tx, userId, config);
+  if (account) await tx.update({ model: "billingAccounts", where, update: funds });
+  else await tx.create({ model: "billingAccounts", data: { ...funds, touchedAt } });
+  return funds;
 }
 
 export async function withWallet<T>(
@@ -154,41 +204,41 @@ export async function withWallet<T>(
   config: WalletConfig,
   action: (wallet: Wallet, now: Date) => T | Promise<T>,
 ) {
-  const where = [{ field: "userId", value: identifier(userId) }];
-  // UPDATE RETURNING locks an existing wallet until commit.
-  let w = await tx.update<Wallet>({ model: "billingWallets", where, update: { touchedAt: config.now() } });
-  if (!w) {
-    w = await openingBalance(tx, userId, config);
-    await tx.create({ model: "billingWallets", data: { ...w, touchedAt: config.now() } });
-  }
-
+  const account = await lockFunds(tx, userId, config);
   const now = config.now();
+  const w = assemble(account, await currentPeriod(tx, userId, now));
   if (w.reservedCredits) await expire(tx, w, now);
   await tx.deleteMany({
     model: "billingUsage",
     where: [
-      ...where,
+      ...accountKey(userId),
       { field: "status", operator: "ne", value: "pending" },
       { field: "createdAt", operator: "lte", value: new Date(+now - config.idempotencyMs) },
     ],
   });
-  const previousPeriod = w.periodId;
   const result = await action(w, now);
-  if (previousPeriod !== w.periodId) {
-    w.creditsConsumed = 0;
-    w.requestCount = 0;
-  }
-  const { periodId, periodExpiresAt, periodCredits, permanentCredits, reservedCredits, creditsConsumed, requestCount } = w;
+  const { periodId, periodCredits, permanentCredits, reservedCredits, creditsConsumed, requestCount } = w;
   balance(w, now);
   signedAmount(periodCredits);
   signedAmount(permanentCredits);
   amount(reservedCredits, true);
   amount(creditsConsumed, true);
   amount(requestCount, true);
+  const usage = { creditsConsumed, requestCount };
+  if (periodId)
+    await tx.update({
+      model: "billingPeriods",
+      where: periodKey(userId, periodId),
+      update: { periodCredits, ...usage },
+    });
   await tx.update({
-    model: "billingWallets",
-    where,
-    update: { periodId, periodExpiresAt, periodCredits, permanentCredits, reservedCredits, creditsConsumed, requestCount },
+    model: "billingAccounts",
+    where: accountKey(userId),
+    update: {
+      permanentCredits,
+      reservedCredits,
+      ...(periodId ? {} : { openingCredits: periodCredits, ...usage }),
+    },
   });
   return result;
 }

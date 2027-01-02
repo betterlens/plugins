@@ -41,7 +41,7 @@ export function webhook<P extends string>(
   options: RevenueCatOptions<P>,
   lookup: (
     userId: string,
-    purchase?: Purchase,
+    purchase?: Purchase<P>,
     testEvent?: boolean,
   ) => (currentId: string | null, active: boolean) => Promise<PlanSnapshot<P> | null>,
 ) {
@@ -83,7 +83,7 @@ export function webhook<P extends string>(
       event.transaction_id && event.store
         ? transactionId(options.environment, event.store, event.transaction_id)
         : undefined;
-    const sync = (purchase?: Purchase) =>
+    const sync = (purchase?: Purchase<P>) =>
       subscriptions?.sync(userId, "revenuecat", lookup(userId, purchase, testEvent));
 
     switch (event.type) {
@@ -97,7 +97,6 @@ export function webhook<P extends string>(
           plan,
           renewal: event.type === "RENEWAL",
           store: event.store!.toLowerCase(),
-          credits: !!plan && !!subscriptions?.hasCredits(plan),
           starts: event.purchased_at_ms,
           expires: event.expiration_at_ms ?? undefined,
         });

@@ -5,7 +5,6 @@ export type Platform = "web" | "ios" | "android";
 export interface Ownership {
   subscriptionSource: Platform | null;
   subscriptionId: string | null;
-  planExpiresAt: Date | null;
   subscriptionConflict: Platform | null;
 }
 

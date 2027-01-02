@@ -262,11 +262,11 @@ test("deleting an owner removes billing state and detaches payment receipts", as
   }));
   await plugin.credits!.reserve(id, Bun.randomUUIDv7(), 10);
   await adapter.delete({ model: "user", where: [{ field: "id", value: id }] });
-  for (const model of ["billingAccounts", "billingWallets", "billingUsage"])
+  for (const model of ["billingAccounts", "billingPeriods", "billingUsage"])
     expect(await adapter.count({ model })).toBe(0);
   expect(
     await adapter.findOne({
-      model: "billingCreditPayments",
+      model: "billingPayments",
       where: [{ field: "reference", value: "p1" }],
     }),
   ).toMatchObject({ userId: null });
@@ -289,8 +289,9 @@ test("a conflicting grant rolls back the plan update too", async () => {
   await sync(first.id, "revenuecat", snapshot);
   await expect(sync(second.id, "revenuecat", snapshot)).rejects.toThrow("CONFLICT");
   expect(
-    await adapter.findOne({ model: "billingAccounts", where: [{ field: "userId", value: second.id }] }),
-  ).toMatchObject({ plan: "free" });
+    await adapter.findOne({ model: "billingPeriods", where: [{ field: "userId", value: second.id }] }),
+  ).toBeNull();
+  expect((await billing.subscriptions!.get(second.id)).plan).toBe("free");
   expect((await wallet.balance(second.id)).available).toBe(0);
 });
 
@@ -500,5 +501,5 @@ test("subscription, newly issued JWT and wallet expire together without a webhoo
   expect((await auth.api.verifyJWT({ body })).payload).toMatchObject({ plan: "free", planExpiresAt: null });
   expect(lookups()).toBe(0);
   expect(await wallet.balance(id)).toMatchObject({ periodCredits: 0, permanentCredits: 5 });
-  expect(lookups()).toBe(1);
+  expect(lookups()).toBe(0);
 });

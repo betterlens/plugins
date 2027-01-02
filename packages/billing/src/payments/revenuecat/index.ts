@@ -8,7 +8,7 @@ export function revenuecat<P extends string>(config: RevenueCatConfig, services:
     throw new Error("Invalid RevenueCat settings");
   const options = { ...config, ...services };
   const lookup =
-    (userId: string, purchase?: Purchase, testEvent = false) =>
+    (userId: string, purchase?: Purchase<P>, testEvent = false) =>
     async (currentId: string | null, active: boolean) => {
       const protectLive = active && !!currentId?.startsWith("rc:PRODUCTION:");
       if (testEvent && protectLive) return { ignored: true } as const;
