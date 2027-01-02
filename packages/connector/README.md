@@ -100,6 +100,8 @@ The connector advertises `nameSearch: true` in `/betterlens/features`. In **User
 
 ### Billing
 
+Use Connector 0.5 and Billing 0.5 together. The period schema replaces the previous wallet storage. Convert existing databases before enabling these views.
+
 The connector reads the views provided by `@betterlens/billing` for the configured catalog. Set `billing: false` to disable them. Reads never refresh a provider, initialize a wallet, settle a charge or release a hold. A stored hold can remain visible until the next billing operation. An unused wallet has no recorded balance. Available credits already exclude reservations and may be negative.
 
 Subscription and credit directories return `items` for up to 25 accounts ordered by user ID. Start without parameters. Pass the returned `next` as `?after=...` or `previous` as `?before=...`. Each page uses one range read and a batch lookup for names and emails. Credit pages also load the active periods in one bounded batch. There is no total count or offset. Disabled directories return 404.
@@ -117,6 +119,6 @@ The directory fetches up to 26 rows to detect the next page and looks up the own
 
 ### Database load
 
-Each connector instance allows four concurrent dashboard reads. The billing endpoints also share a limit of 15 requests per rolling second per instance. Excess requests receive HTTP 429 before a connector query. An overview uses at most five adapter reads, a user page or profile three, and a billing profile six. The connector reads only the displayed records and uses database counts for overview totals. BetterLens caches the project overview for up to one minute. Waitlist and billing totals are read directly from the connector, as are user details.
+Each connector instance allows four concurrent dashboard reads. The billing endpoints also share a limit of 15 requests per rolling second per instance. Excess requests receive HTTP 429 before a connector query. An overview uses at most five adapter reads, a user page or profile three, and a billing profile up to seven including the check for a replaced opening allowance. The connector reads only the displayed records and uses database counts for overview totals. BetterLens caches the project overview for up to one minute. Waitlist and billing totals are read directly from the connector, as are user details.
 
 Exact counts and deep offset pagination can still be expensive. On large installations inspect query plans for the actual data distribution. Check indexes on `user(createdAt)`, `session(createdAt)`, `account(userId)` and `session(userId)` first. For large organizations check `member(organizationId, createdAt)`. For selective session expiry counts, evaluate `session(expiresAt)`. The billing plugin declares indexes on `billingPeriods(plan, endsAt)` and `billingPeriods(userId, endsAt)`. With multiple plans, SQLite may walk the user ID index to find enough active accounts. The application owns migrations. The connector never runs DDL.

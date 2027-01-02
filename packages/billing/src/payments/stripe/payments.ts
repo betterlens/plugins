@@ -68,7 +68,7 @@ export async function grantInvoice<P extends string>(
   invoice: Stripe.Invoice,
 ) {
   const payment = await paidPeriod(options, invoice);
-  if (!payment) return "ignored" as const;
+  if (!payment) return "no_eligible_invoice_line";
   const { userId, customer } = await userFor(db, stripeId(invoice.customer));
   return options.subscriptions!.sync(userId, "stripe", async (currentId) => {
     const state = await subscription(options, customer, currentId, payment);
@@ -106,15 +106,15 @@ export async function grantPurchase<P extends string>(
   paidAt: Date,
 ) {
   if (session.mode !== "payment" || session.payment_status !== "paid" || (session.amount_total ?? 0) <= 0)
-    return;
+    return "no_paid_pack";
   if (!Number.isFinite(+paidAt)) throw new Error("Invalid payment date");
   const item = await oneTimeItem(options, session.id);
-  if (!item) return;
+  if (!item) return "unmapped_pack";
   const { userId } = await userFor(db, stripeId(session.customer));
   const reference = "stripe:" + session.id;
   const pack = options.catalog.stripe.topUps[item.product]!;
   const result = await options.wallet!.commands.purchase(userId, reference, item.quantity * pack.credits, {
-    packId: item.name,
+    productId: item.name,
     quantity: item.quantity,
     purchasedAt: paidAt,
   });
@@ -127,13 +127,13 @@ export async function syncRefund<P extends string>(
   chargeId?: string,
 ) {
   const { client, wallet, licenses } = options;
-  if (!chargeId) return;
+  if (!chargeId) return "no_charge";
   // A failed or canceled refund can reduce the cumulative total again.
   const adjustedAt = Date.now();
   const charge = await client.charges.retrieve(chargeId);
   const customer = stripeId(charge.customer);
   const intent = stripeId(charge.payment_intent);
-  if (!customer || !intent) return;
+  if (!customer || !intent) return "no_linked_payment";
   const adjustment = { paymentAmount: charge.amount, refundAmount: charge.amount_refunded, adjustedAt };
 
   async function apply(reference: string, isCreditPayment: () => Promise<boolean>) {
@@ -141,10 +141,11 @@ export async function syncRefund<P extends string>(
     let owner = await receiptOwner(db, change);
     // Previous purchases stay refundable even if the price was removed from the catalog.
     if (owner === undefined) {
-      if (!(await isCreditPayment())) return;
+      if (!(await isCreditPayment())) return "no_matching_payment";
       owner = (await userFor(db, customer)).userId;
     }
-    if (owner) await wallet!.commands.refund(owner, change);
+    if (!owner) return "deleted_owner";
+    if (!(await wallet!.commands.refund(owner, change)).applied) return "unchanged_refund";
   }
 
   const sessions = await client.checkout.sessions.list({ payment_intent: intent, limit: 2 });
@@ -152,10 +153,10 @@ export async function syncRefund<P extends string>(
   const session = sessions.data[0];
   if (session?.mode === "payment") {
     if (stripeId(session.customer) !== customer) throw new Error("Stripe customer mismatch");
-    if (wallet) await apply("stripe:" + session.id, async () => !!(await oneTimeItem(options, session.id)));
-    return;
+    if (!wallet) return "credits_disabled";
+    return apply("stripe:" + session.id, async () => !!(await oneTimeItem(options, session.id)));
   }
-  if (!licenses && !(wallet && options.subscriptions)) return;
+  if (!licenses && !(wallet && options.subscriptions)) return "subscriptions_disabled";
   const invoices = await client.invoicePayments.list({
     payment: { type: "payment_intent", payment_intent: intent },
     status: "paid",
@@ -163,16 +164,16 @@ export async function syncRefund<P extends string>(
   });
   if (invoices.data.length > 1) throw new Error("Ambiguous Stripe payment");
   const invoiceId = stripeId(invoices.data[0]?.invoice);
-  if (!invoiceId) return;
+  if (!invoiceId) return "no_linked_invoice";
   const invoice = licenses ? await client.invoices.retrieve(invoiceId) : undefined;
   if (
     invoice &&
     (await syncLicense(options, customer, stripeId(invoice.parent?.subscription_details?.subscription)))
   )
     return;
-  if (wallet && options.subscriptions)
-    await apply(
-      "stripe:" + invoiceId,
-      async () => !!(await paidPeriod(options, invoice ?? (await client.invoices.retrieve(invoiceId)))),
-    );
+  if (!wallet || !options.subscriptions) return "subscriptions_disabled";
+  return apply(
+    "stripe:" + invoiceId,
+    async () => !!(await paidPeriod(options, invoice ?? (await client.invoices.retrieve(invoiceId)))),
+  );
 }

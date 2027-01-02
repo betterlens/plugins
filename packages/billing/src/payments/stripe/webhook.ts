@@ -22,7 +22,7 @@ async function handle<P extends string>(
     case "customer.subscription.resumed": {
       const sub = event.data.object;
       if (await syncLicense(options, stripeId(sub.customer), sub.id)) return;
-      if (!subscriptions) return "ignored";
+      if (!subscriptions) return "subscriptions_disabled";
       const { userId, customer } = await userFor(db, stripeId(event.data.object.customer));
       return subscriptions.sync(userId, "stripe", (currentId) => subscription(options, customer, currentId));
     }
@@ -38,12 +38,13 @@ async function handle<P extends string>(
       )
         return;
       if (subscriptions) return grantInvoice(db, options, event.data.object);
-      return "ignored";
+      return "subscriptions_disabled";
     }
 
     case "checkout.session.expired":
     case "checkout.session.async_payment_failed":
-      if (subscriptions || licenses) await options.checkout.closeWeb(event.data.object.id);
+      if (!subscriptions && !licenses) return "checkout_disabled";
+      await options.checkout.closeWeb(event.data.object.id);
       return;
 
     // A licensed subscription closes only its own checkout reservation.
@@ -55,25 +56,25 @@ async function handle<P extends string>(
           await options.checkout.closeWeb(session.id);
           return;
         }
-        if (!subscriptions) return "ignored";
+        if (!subscriptions) return "subscriptions_disabled";
         const { userId, customer } = await userFor(db, stripeId(event.data.object.customer));
         return subscriptions.sync(userId, "stripe", (currentId) =>
           subscription(options, customer, currentId),
         );
       }
       if (wallet) return grantPurchase(db, options, event.data.object, new Date(event.created * 1000));
-      return;
+      return "credits_disabled";
 
     // Refunds and reversals share the charge's cumulative refunded amount.
     case "charge.refunded":
       if (wallet || licenses) return syncRefund(db, options, event.data.object.id);
-      return;
+      return "refunds_disabled";
     case "refund.updated":
     case "refund.failed":
       if (wallet || licenses) return syncRefund(db, options, stripeId(event.data.object.charge));
-      return;
+      return "refunds_disabled";
     default:
-      return "ignored";
+      return "unsupported_event";
   }
 }
 
@@ -110,7 +111,7 @@ export function webhook<P extends string>(options: StripeOptions<P>) {
       };
       try {
         const result = await trackWebhook(ctx.context, options.now, delivery, async () => {
-          if (event.livemode !== options.livemode) return "ignored";
+          if (event.livemode !== options.livemode) return "other_environment";
           return handle(ctx.context.adapter, options, event);
         });
         return ctx.json(result);

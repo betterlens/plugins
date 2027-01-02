@@ -36,7 +36,7 @@ export type PlanSnapshot<P extends string> =
   | Subscription<P>
   | { blocked: Platform; conflict?: Platform; invoice?: PaidPeriod<P>; expiredAt?: Date }
   | { refund: PlanRefund }
-  | { ignored: true }
+  | { ignored: true; reason?: string }
   | { retry: true; invoice?: PaidPeriod<P> };
 
 export type PlanSync<P extends string> = ReturnType<typeof plans<P>>;
@@ -111,6 +111,7 @@ export function plans<Plan extends string>(
     return !!(await payment(tx, userId, {
       reference: paid.reference ?? paid.id,
       periodId: paid.id,
+      productId: paid.paidPlan,
       amount: allowances[paid.paidPlan]!,
       ifClaimed: paid.ifClaimed,
     }));
@@ -124,17 +125,26 @@ export function plans<Plan extends string>(
     const paid = active.period;
     let periodId = paid?.id ?? active.subscriptionId;
     let startsAt = active.startsAt ?? at;
-    // Stripe keeps the original cycle start after a paid mid-cycle change.
-    if (
-      active.source === "web" &&
-      current?.subscriptionId === active.subscriptionId &&
-      current.startsAt >= startsAt &&
-      current.startsAt < active.expiresAt &&
-      !paid?.change &&
-      current.periodId !== periodId
-    ) {
-      periodId = current.periodId;
-      startsAt = current.startsAt;
+    // Stripe retains the cycle start after a change. Match the effective
+    // grant by contract and dates, including when access is suspended.
+    if (active.source === "web" && !paid?.change && startsAt <= at) {
+      const cycle =
+        current ??
+        (
+          await tx.findMany<StoredPeriod>({
+            model: "billingPeriods",
+            where: [
+              ...accountKey(userId),
+              { field: "subscriptionId", value: active.subscriptionId },
+              { field: "startsAt", operator: "gte", value: startsAt },
+              { field: "startsAt", operator: "lte", value: at },
+            ],
+            sortBy: { field: "startsAt", direction: "desc" },
+            limit: 1,
+          })
+        )[0];
+      if (cycle?.subscriptionId === active.subscriptionId && cycle.startsAt >= startsAt)
+        periodId = cycle.periodId;
     }
     const replacement =
       current &&
@@ -147,7 +157,8 @@ export function plans<Plan extends string>(
     if (previous) startsAt = previous.startsAt;
     if (replacement && startsAt < at) startsAt = at;
     const receipt = paid && (await periodReceipt(tx, userId, periodId));
-    if (receipt?.refunded && (active.source !== "web" || startsAt > at || !previous?.enabled)) return false;
+    const enabled =
+      !receipt?.refunded || (active.source === "web" && startsAt <= at && previous?.enabled !== false);
     if (
       !replacement &&
       previous &&
@@ -164,11 +175,12 @@ export function plans<Plan extends string>(
         model: "billingPeriods",
         where: [
           ...accountKey(userId),
-          { field: "subscriptionSource", operator: "ne", value: active.source },
-          { field: "startsAt", operator: "lte", value: at },
+          active.source === "web"
+            ? { field: "subscriptionId", operator: "ne", value: active.subscriptionId }
+            : { field: "subscriptionSource", operator: "ne", value: active.source },
           { field: "endsAt", operator: "gt", value: at },
         ],
-        update: { endsAt: at, periodCredits: 0, quota: 0 },
+        update: { enabled: false, periodCredits: 0, quota: 0 },
       });
     }
     const result = await savePeriod(
@@ -185,8 +197,9 @@ export function plans<Plan extends string>(
         periodCredits: receipt?.periodCredits ?? 0,
       },
       previous,
+      enabled,
     );
-    if (wallet && receipt && !previous?.quota && receipt.quota > 0) {
+    if (wallet && startsAt <= at && enabled && receipt && !previous?.quota && receipt.quota > 0) {
       await tx.update({
         model: "billingAccounts",
         where: accountKey(userId),
@@ -200,7 +213,7 @@ export function plans<Plan extends string>(
     userId: string,
     provider: Provider,
     read: (currentId: string | null, active: boolean) => Promise<PlanSnapshot<Plan> | null>,
-    event?: { checking?: boolean; refund?: PlanRefund },
+    event?: { checking?: boolean; refund?: PlanRefund; expiredAt?: Date },
   ) {
     if (!db) throw new Error("Initialize Better Auth before syncing plans");
     const account = await ensureAccount(db, userId);
@@ -214,7 +227,7 @@ export function plans<Plan extends string>(
     }
     if (state && "ignored" in state) {
       if (event?.checking) throw new CreditError("CONFLICT");
-      return { ignored: true };
+      return { ignored: true, reason: state.reason ?? "unconfirmed_or_protected_access" };
     }
     if (event?.checking && !state && !account.subscriptionSource && !account.subscriptionConflict) return;
 
@@ -222,10 +235,13 @@ export function plans<Plan extends string>(
     const inactive = state && "blocked" in state ? state : null;
     const invoice = state && "invoice" in state ? state.invoice : undefined;
     // A prior cycle still visible at the provider cannot revoke its paid successor.
-    const expiredAt = inactive?.expiredAt ?? (state && "expiresAt" in state ? state.expiresAt : undefined);
+    const expiredAt =
+      event?.expiredAt ??
+      inactive?.expiredAt ??
+      (state && "expiresAt" in state ? state.expiresAt : undefined);
     if (!current && live && expiredAt && expiredAt <= live.startsAt && !event?.refund) {
       if (event?.checking && live.subscriptionSource) throw existingSubscription(live.subscriptionSource);
-      return { ignored: true };
+      return { ignored: true, reason: "older_period" };
     }
     const refundOnly = state && "refund" in state && live && live.periodId !== state.refund.reference;
     const decision = refundOnly
@@ -269,13 +285,18 @@ export function plans<Plan extends string>(
       if (
         active?.period?.change &&
         live?.subscriptionId === active.subscriptionId &&
-        live.plan === active.plan &&
-        live.quota === allowances[active.plan] &&
-        live.periodId !== active.period.id &&
-        !(await periodReceipt(tx, userId, live.periodId))?.refunded
+        live.periodId !== active.period.id
       ) {
-        const { id, reference } = active.period;
-        return !!(await payment(tx, userId, { reference: reference ?? id, periodId: id, amount: 0 }));
+        const original = await periodReceipt(tx, userId, live.periodId);
+        if (original && original.productId === active.period.paidPlan && !original.refunded) {
+          const { id, reference, paidPlan } = active.period;
+          return !!(await payment(tx, userId, {
+            reference: reference ?? id,
+            periodId: id,
+            productId: paidPlan,
+            amount: 0,
+          }));
+        }
       }
       const funded = await record(tx, userId, active?.period);
       if (!updateAccess) return recorded || funded;
@@ -289,12 +310,21 @@ export function plans<Plan extends string>(
           });
         return true;
       }
-      // A pause or cancellation applies to live access. A separate paid future
-      // period is revoked by its own refund, never by an older expiration.
+      // A pause caps effective access until the provider extends it again.
+      // Loss of ownership invalidates even grants that have not started.
+      const ended = !inactive && !expiredAt;
+      const at = now();
       return !!(await tx.updateMany({
         model: "billingPeriods",
-        where: [...accountKey(userId), ...activeAt(now())],
-        update: { enabled: false },
+        where: [
+          ...accountKey(userId),
+          { field: "subscriptionSource", value: account.subscriptionSource },
+          { field: "endsAt", operator: "gt", value: at },
+          ...(ended
+            ? [{ field: "enabled", value: true }]
+            : [{ field: "startsAt", operator: "lte" as const, value: at }]),
+        ],
+        update: ended ? { enabled: false } : { endsAt: at },
       }));
     });
 
@@ -323,6 +353,7 @@ export function plans<Plan extends string>(
     if (inactive && event?.checking) throw existingSubscription(inactive.blocked);
     return {
       verified: target,
+      reason: active?.period?.paidPlan || invoice ? "duplicate_payment" : "unchanged_access",
       ignored: !applied && !adjustment && account.subscriptionConflict === conflict,
     };
   }

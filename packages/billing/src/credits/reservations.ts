@@ -1,4 +1,5 @@
 import type { DBTransactionAdapter as Tx } from "better-auth";
+import { periodKey, type StoredPeriod } from "../subscriptions/periods.js";
 import { balance, giveBack, type WalletConfig } from "./balance.js";
 import { amount, CreditError, type Reservation, type Wallet } from "./schema.js";
 
@@ -22,19 +23,36 @@ function receipt(w: Wallet, r: Reservation, replayed: boolean, now: Date) {
 
 // The wallet lock serializes settlements, even when steps finish out of order.
 async function recordUsage(tx: Tx, w: Wallet, r: Reservation, consumed: number) {
-  if (!consumed || r.periodId !== w.periodId) return;
-  w.creditsConsumed += consumed;
-  const counted = r.requestId && await tx.findOne({
-    model: "billingUsage",
-    select: ["id"],
-    where: [
-      { field: "userId", value: w.userId },
-      { field: "requestId", value: r.requestId },
-      { field: "periodId", value: r.periodId },
-      { field: "consumed", operator: "gt", value: 0 },
-    ],
-  });
-  if (!counted) w.requestCount++;
+  if (!consumed) return;
+  const counted =
+    r.requestId &&
+    (await tx.findOne({
+      model: "billingUsage",
+      select: ["id"],
+      where: [
+        { field: "userId", value: w.userId },
+        { field: "requestId", value: r.requestId },
+        { field: "periodId", value: r.periodId },
+        { field: "consumed", operator: "gt", value: 0 },
+      ],
+    }));
+  if (r.periodId === w.periodId) {
+    w.creditsConsumed += consumed;
+    if (!counted) w.requestCount++;
+  } else if (r.periodId) {
+    const where = periodKey(w.userId, r.periodId);
+    const model = "billingPeriods";
+    const original = await tx.findOne<StoredPeriod>({ model, where });
+    if (original)
+      await tx.update({
+        model,
+        where,
+        update: {
+          creditsConsumed: original.creditsConsumed + consumed,
+          requestCount: original.requestCount + (counted ? 0 : 1),
+        },
+      });
+  }
 }
 
 export async function reserve(
@@ -101,7 +119,7 @@ export async function finish(tx: Tx, w: Wallet, now: Date, id: string, actual: n
     return receipt(w, r, true, now);
   }
   const held = r.periodReserved + r.permanentReserved;
-  await giveBack(tx, w, r, Math.min(consumed, held));
+  await giveBack(tx, w, r, Math.min(consumed, held), now);
   if (consumed > held) {
     const excess = consumed - held;
     const monthly = r.periodId === w.periodId ? Math.max(0, balance(w, now).periodCredits) : 0;

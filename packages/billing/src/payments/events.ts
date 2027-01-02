@@ -37,7 +37,7 @@ interface Delivery {
   payload: Record<string, string | number | undefined>;
 }
 
-export type Outcome = void | "ignored" | { ignored: boolean };
+export type Outcome = void | string | { ignored: boolean; reason?: string };
 
 /* Never store request headers, raw provider objects or exception messages. */
 export async function trackWebhook(
@@ -51,7 +51,10 @@ export async function trackWebhook(
   let error: string | undefined;
   try {
     const result = await handle();
-    status = result === "ignored" || result?.ignored ? "ignored" : "processed";
+    const reason =
+      typeof result === "string" ? result : result?.ignored && (result.reason ?? "duplicate_payment");
+    if (reason) delivery.payload.reason = reason;
+    status = reason ? "ignored" : "processed";
     return status === "ignored" ? { ignored: true } : { success: true };
   } catch (cause) {
     if (cause instanceof CreditError) error = cause.code;

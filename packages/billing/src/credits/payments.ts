@@ -1,4 +1,4 @@
-import { accountKey } from "../accounts.js";
+import { accountKey, type BillingAccount } from "../accounts.js";
 import { periodKey, type StoredPeriod } from "../subscriptions/periods.js";
 import type { DBTransactionAdapter as Tx } from "better-auth";
 import { amount, CreditError, identifier } from "./schema.js";
@@ -19,6 +19,7 @@ export interface Refund {
 }
 
 interface Receipt extends Refund {
+  productId: string | null;
   userId: string | null;
   periodId: string | null;
   amount: number;
@@ -34,13 +35,14 @@ export async function receiptOwner(db: Tx, adjustment: Refund, fallback?: string
 }
 
 export interface PackPurchase {
-  packId: string;
+  productId: string;
   quantity: number;
   purchasedAt: Date;
 }
 
 interface Purchase {
   pack?: PackPurchase;
+  productId?: string;
   reference: string;
   amount: number;
   periodId?: string;
@@ -68,7 +70,7 @@ export async function payment(tx: Tx, userId: string, purchase: Purchase) {
       throw new CreditError("CONFLICT");
     return false;
   }
-  const data = { amount: units, periodId, ...purchase.pack };
+  const data = { amount: units, periodId, productId: purchase.productId, ...purchase.pack };
   if (old) await tx.update({ model, where, update: data });
   else
     await tx.create({
@@ -82,6 +84,7 @@ export async function periodReceipt(tx: Tx, userId: string, periodId: string) {
   const receipt = await tx.findOne<Receipt>({ model, where: periodKey(userId, periodId) });
   if (!receipt) return null;
   return {
+    productId: receipt.productId,
     quota: receipt.amount,
     periodCredits: receipt.amount - refunded(receipt.amount, receipt),
     refunded: receipt.refundAmount === receipt.paymentAmount,
@@ -112,16 +115,29 @@ export async function refundPayment(tx: Tx, userId: string, change: Refund, now:
     const where = periodKey(userId, old.periodId);
     const row = await tx.findOne<StoredPeriod>({ model: "billingPeriods", where });
     if (row && row.quota != null && (row.quota || !old.amount)) {
-      // Only a refund can disable a future grant before its start.
-      const future = row.startsAt > now;
-      const revoke = refundAmount === paymentAmount && (future || reference.startsWith("rc:"));
-      const restore = future && old.refundAmount === old.paymentAmount && refundAmount < paymentAmount;
+      // Stripe access for an already active term follows its subscription status.
+      const revoke = refundAmount === paymentAmount && (row.startsAt > now || reference.startsWith("rc:"));
+      // Reinstating a payment cannot undo a transfer or a cancellation.
+      const reversed = old.refundAmount === old.paymentAmount && refundAmount < paymentAmount;
+      const owner =
+        reversed &&
+        !row.enabled &&
+        row.endsAt > now &&
+        (await tx.findOne<BillingAccount>({
+          model: "billingAccounts",
+          where: accountKey(userId),
+        }));
+      const restore =
+        owner &&
+        (row.subscriptionSource === "web"
+          ? owner.subscriptionId === row.subscriptionId
+          : owner.subscriptionSource === row.subscriptionSource);
       await tx.update({
         model: "billingPeriods",
         where,
         update: {
           periodCredits: row.periodCredits - delta,
-          ...((revoke || restore) && { enabled: restore }),
+          ...((revoke || restore) && { enabled: !!restore }),
         },
       });
     }

@@ -43,6 +43,7 @@ export async function savePeriod(
   tx: Tx,
   next: Omit<StoredPeriod, "creditsConsumed" | "requestCount" | "enabled">,
   previous: StoredPeriod | null = null,
+  enabled = true,
 ) {
   const { userId, periodId, startsAt } = next;
   const model = "billingPeriods";
@@ -69,13 +70,13 @@ export async function savePeriod(
     update: { endsAt: startsAt },
   });
   if (!previous) {
-    await tx.create({ model, data: { ...next, enabled: true, creditsConsumed: 0, requestCount: 0 } });
+    await tx.create({ model, data: { ...next, enabled, creditsConsumed: 0, requestCount: 0 } });
     return true;
   }
   const fund = previous.quota == null && next.quota != null;
   if (
     !fund &&
-    previous.enabled &&
+    previous.enabled === enabled &&
     previous.plan === next.plan &&
     +previous.startsAt === +next.startsAt &&
     +previous.endsAt === +next.endsAt
@@ -85,7 +86,7 @@ export async function savePeriod(
     model,
     where,
     update: {
-      enabled: true,
+      enabled,
       plan: next.plan,
       startsAt: next.startsAt,
       endsAt: next.endsAt,

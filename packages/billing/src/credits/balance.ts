@@ -44,11 +44,12 @@ export function balance(w: StoredBalance, now: Date) {
 }
 
 /* Return unused credits to the balances that funded the reservation. */
-export async function giveBack(tx: Tx, w: Wallet, r: Reservation, used: number) {
+export async function giveBack(tx: Tx, w: Wallet, r: Reservation, used: number, now: Date) {
   w.reservedCredits -= r.periodReserved + r.permanentReserved;
   const unused = Math.max(0, r.periodReserved - used);
-  if (r.periodId === w.periodId) w.periodCredits += unused;
-  else if (r.periodId && unused) {
+  if (unused && r.periodId === w.periodId) {
+    if (r.periodId || !(await startedGrants(tx, [w.userId], now)).length) w.periodCredits += unused;
+  } else if (r.periodId && unused) {
     // Suspended access may resume. Only its original period can recover this hold.
     const where = periodKey(w.userId, r.periodId);
     const original = await tx.findOne<StoredPeriod>({ model: "billingPeriods", where });
@@ -102,6 +103,37 @@ export interface Funds {
   requestCount: number;
 }
 
+/* An early first payment must not erase the welcome balance before
+ * its start or let it reappear if the entire first term passed offline.
+ * Check only accounts still carrying that allowance, in one dashboard batch. */
+function startedGrants(db: Tx, users: string[], now: Date) {
+  return db.findMany<{ userId: string }>({
+    model: "billingPeriods",
+    select: ["userId"],
+    where: [
+      { field: "userId", operator: "in", value: users },
+      { field: "quota", operator: "gt", value: 0 },
+      { field: "startsAt", operator: "lte", value: now },
+      { field: "enabled", value: true },
+    ],
+    limit: users.length === 1 ? 1 : Number.MAX_SAFE_INTEGER,
+  });
+}
+
+export async function expireOpening(db: Tx, accounts: Funds[], now: Date) {
+  const opening = accounts.filter((a) => a.openingCredits);
+  if (!opening.length) return;
+  const grants = await startedGrants(
+    db,
+    opening.map((a) => a.userId),
+    now,
+  );
+  const replaced = new Set(grants.map((g) => g.userId));
+  for (const a of opening) {
+    if (replaced.has(a.userId)) a.openingCredits = a.creditsConsumed = a.requestCount = 0;
+  }
+}
+
 export function assemble(
   account: Funds,
   period?: Pick<
@@ -148,9 +180,27 @@ export async function readBalance(db: DBAdapter, userId: string, config: WalletC
   if (!account && !config.initialCredits)
     return balance(assemble(await initialFunds(db, userId, config)), now);
   if (!due && account && account.openingCredits != null) {
-    return balance(assemble(account, await currentPeriod(db, userId, now)), now);
+    const period = await currentPeriod(db, userId, now);
+    // One debit can change both rows. Validate the first read after reading
+    // the second, and fall back to the normal account lock only on contention.
+    const stable = await db.findOne({
+      model: "billingAccounts",
+      select: ["id"],
+      where: [
+        ...accountKey(userId),
+        { field: "permanentCredits", value: account.permanentCredits },
+        { field: "reservedCredits", value: account.reservedCredits },
+        { field: "openingCredits", value: account.openingCredits },
+      ],
+    });
+    if (stable) {
+      if (!period?.quota) await expireOpening(db, [account], now);
+      return balance(assemble(account, period), now);
+    }
   }
-  return walletTransaction(db, (tx) => withWallet(tx, userId, config, balance));
+  return walletTransaction(db, async (tx) =>
+    withWallet(tx, await lockFunds(tx, userId, config), config, balance),
+  );
 }
 
 async function expire(tx: Tx, w: Wallet, now: Date) {
@@ -158,7 +208,7 @@ async function expire(tx: Tx, w: Wallet, now: Date) {
   for (;;) {
     const rows = await tx.findMany<Reservation>({ model: "billingUsage", where, limit: 100 });
     if (!rows.length) break;
-    for (const r of rows) await giveBack(tx, w, r, 0);
+    for (const r of rows) await giveBack(tx, w, r, 0, now);
     await tx.updateMany({
       model: "billingUsage",
       where: [...where, { field: "operationId", operator: "in", value: rows.map((r) => r.operationId) }],
@@ -200,13 +250,15 @@ export async function lockFunds(tx: Tx, userId: string, config: WalletConfig) {
 
 export async function withWallet<T>(
   tx: Tx,
-  userId: string,
+  account: Funds,
   config: WalletConfig,
   action: (wallet: Wallet, now: Date) => T | Promise<T>,
 ) {
-  const account = await lockFunds(tx, userId, config);
+  const { userId } = account;
   const now = config.now();
-  const w = assemble(account, await currentPeriod(tx, userId, now));
+  const period = await currentPeriod(tx, userId, now);
+  if (!period?.quota) await expireOpening(tx, [account], now);
+  const w = assemble(account, period);
   if (w.reservedCredits) await expire(tx, w, now);
   await tx.deleteMany({
     model: "billingUsage",
@@ -237,7 +289,9 @@ export async function withWallet<T>(
     update: {
       permanentCredits,
       reservedCredits,
-      ...(periodId ? {} : { openingCredits: periodCredits, ...usage }),
+      ...(periodId
+        ? { openingCredits: period?.quota ? 0 : account.openingCredits }
+        : { openingCredits: periodCredits, ...usage }),
     },
   });
   return result;

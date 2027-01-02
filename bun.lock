@@ -35,7 +35,7 @@
     },
     "packages/connector": {
       "name": "@betterlens/connector",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "dependencies": {
         "centrifuge": "^5.9.0",
         "ws": "^8.23.4",

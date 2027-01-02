@@ -62,9 +62,9 @@ The counters start at zero, survive receipt cleanup and reset when the wallet ch
 ## Payments and refunds
 
 - Each verified paid period carries its own quota and remaining balance. A renewal received early becomes available at its start. The earlier balance is usable until then. Trials and free months grant no credits. A paid introductory month qualifies.
-- An effective paid plan change starts a new period with its full quota. Upgrading from an exhausted 100-credit plan to a 300-credit plan gives 300 credits, including when the provider billed a price adjustment. Held credits can only return to their original period.
+- An effective paid plan change starts a new period with its full quota. Upgrading from an exhausted 100-credit plan to a 300-credit plan gives 300 credits, including when the provider billed a price adjustment. The purchased plan on the receipt distinguishes a price adjustment for the same plan from two different plans with equal quotas. Held credits can only return to their original period.
 - A paid pack adds its size times the quantity. Duplicate payments and refunds have no further effect. A refund arriving first is applied when its payment arrives.
-- A refund debits the original balance and leaves outstanding reservations unchanged. Available credits can become negative. Partial refunds use the cumulative refunded fraction, rounded down to whole credits. A reversal restores the difference.
+- A refund debits the original balance and leaves outstanding reservations unchanged. Available credits can become negative. Partial refunds use the cumulative refunded fraction, rounded down to whole credits. A reversal restores the difference. It cannot extend an expired term or override loss of ownership. For an active Stripe term, access follows the subscription status. A full refund of a future term disables that grant.
 - A monthly balance, including a deficit, stops counting when access to that period ends. Reconfirming the same period does not refill it. A new paid month starts with its full allowance. Permanent balances and deficits carry forward.
 
 ### Example of a pack refund during a job
@@ -95,7 +95,7 @@ For a request with multiple steps, send the same `X-BetterLens-Request-Id` heade
 
 ## Standalone wallet
 
-Register `const payments = billing({ credits: {} })` in Better Auth for a wallet without a catalog or payment provider. `initialCredits` defaults to zero. With subscriptions the opening allowance has no expiry and is replaced by the first paid period. Without subscriptions it is permanent. Purchased packs remain separate in both cases.
+Register `const payments = billing({ credits: {} })` in Better Auth for a wallet without a catalog or payment provider. `initialCredits` defaults to zero. With subscriptions the opening allowance has no expiry and is replaced when the first funded period starts, even if the renewal arrived early or the user stayed offline for the whole period. Without subscriptions it is permanent. Purchased packs remain separate in both cases.
 
 After Better Auth initializes, trusted server code can fund the wallet. Use a unique payment reference and reuse it for the corresponding refund.
 

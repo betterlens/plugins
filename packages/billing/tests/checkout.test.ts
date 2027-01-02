@@ -247,8 +247,12 @@ test("a fully discounted subscription grants and renews access without funding c
   const f = await fixture(true);
   f.state.stripe = true;
   const session = {
-    mode: "subscription", customer: f.sub.customer, subscription: f.sub.id,
-    amount_total: 0, payment_intent: null, payment_status: "no_payment_required",
+    mode: "subscription",
+    customer: f.sub.customer,
+    subscription: f.sub.id,
+    amount_total: 0,
+    payment_intent: null,
+    payment_status: "no_payment_required",
   };
   expect((await f.sendStripe("checkout.session.completed", session)).status).toBe(200);
   expect((await f.readPlan()).plan).toBe("premium");
@@ -953,4 +957,41 @@ test("an Android payment visible alongside the selected iOS entitlement flags th
     conflict: row?.subscriptionConflict,
     available: (await f.wallet.balance(f.id)).available,
   }).toEqual({ statuses: [200, 200], source: "ios", conflict: "android", available: 80 });
+});
+
+/* Period boundaries, retries and payment ordering */
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+const available = async (f: Fixture) => (await f.wallet.balance(f.id)).available;
+test("confirmed provider handoff then stale notification", async () => {
+  const f = await fixture();
+  f.state.stripe = true;
+  await f.invoice();
+  f.state.mobile = "ios";
+  await f.sendRC();
+  f.state.stripe = false;
+  await f.sendStripe("customer.subscription.deleted");
+  await f.wallet.consume(f.id, f.time.operationId(), 15);
+  await f.sendStripe("customer.subscription.deleted");
+
+  expect([(await f.readPlan()).subscriptionSource, await available(f)]).toEqual(["ios", 65]);
+});
+test("future web period cannot replace confirmed mobile owner", async () => {
+  const f = await fixture();
+  f.state.stripe = true;
+  await f.invoice();
+  f.state.mobile = "ios";
+  await f.sendRC();
+  const item = f.sub.items.data[0]!;
+  item.current_period_start = item.current_period_end;
+  item.current_period_end += 3600;
+  await f.sendStripe("customer.subscription.updated");
+  f.state.stripe = false;
+  await f.sendStripe("customer.subscription.deleted");
+  const now = [(await f.readPlan()).subscriptionSource, await available(f)];
+  f.time.advance(3600_000);
+
+  expect([now, [(await f.readPlan()).subscriptionSource, await available(f)]]).toEqual([
+    ["ios", 80],
+    ["ios", 80],
+  ]);
 });

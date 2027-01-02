@@ -1,8 +1,11 @@
+import { accountKey } from "../accounts.js";
 import { activeAt, savePeriod, currentPeriod } from "../subscriptions/periods.js";
 import type { DBAdapter, DBTransactionAdapter as Tx } from "better-auth";
 import {
   balance,
   readBalance,
+  expireOpening,
+  type Funds,
   lockFunds,
   assemble,
   walletTransaction,
@@ -57,7 +60,10 @@ export function credits(options: CreditOptions = {}, recurring = false) {
     return db;
   }
   function use<T>(userId: string, fn: (tx: Tx, w: Wallet, now: Date) => Promise<T>) {
-    return walletTransaction(database(), (tx) => withWallet(tx, userId, config, (w, now) => fn(tx, w, now)));
+    return walletTransaction(database(), async (tx) => {
+      const account = await lockFunds(tx, userId, config);
+      return withWallet(tx, account, config, (w, now) => fn(tx, w, now));
+    });
   }
   async function complete(userId: string, id: string, actual: number | null) {
     const key = operationId.parse(id);
@@ -75,7 +81,9 @@ export function credits(options: CreditOptions = {}, recurring = false) {
     return walletTransaction(database(), async (tx) => {
       await lockFunds(tx, userId, config);
       const applied = await apply(tx, config.now());
-      return withWallet(tx, userId, config, (w, now) => ({ applied, ...balance(w, now) }));
+      // A refund may have changed the permanent balance under the existing lock.
+      const account = await tx.findOne<Funds>({ model: "billingAccounts", where: accountKey(userId) });
+      return withWallet(tx, account!, config, (w, now) => ({ applied, ...balance(w, now) }));
     });
   }
   const commands = {
@@ -157,6 +165,7 @@ export function credits(options: CreditOptions = {}, recurring = false) {
     config,
     project: {
       active: () => activeAt(config.now()),
+      expireOpening: (accounts: Funds[]) => expireOpening(database(), accounts, config.now()),
       balance: (...args: Parameters<typeof assemble>) => {
         const w = assemble(...args);
         return {
@@ -170,7 +179,8 @@ export function credits(options: CreditOptions = {}, recurring = false) {
     endpoints: endpoints(commands, options.serviceToken),
     async refundReceipt(userId: string, adjustment: Refund & { existingOnly?: boolean }) {
       const owner = await receiptOwner(database(), adjustment, adjustment.existingOnly ? undefined : userId);
-      if (owner) await commands.refund(owner, adjustment);
+      if (!owner) return "no_matching_payment";
+      if (!(await commands.refund(owner, adjustment)).applied) return "unchanged_refund";
     },
     bind(adapter: DBAdapter) {
       if (db && db !== adapter) throw new Error("Create a billing instance per auth instance");

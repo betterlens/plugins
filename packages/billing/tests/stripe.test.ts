@@ -17,6 +17,7 @@ async function fixture(paidPrice: 10 | 15 = 15) {
   const time = clock();
   const config = {
     subscriptions: {
+      equal: { credits: 60, stripe: { product: "prod_equal", price: "price_equal" } },
       pro: { credits: 60, stripe: { product: "prod_pro", price: "price_pro_15" } },
       plus: { credits: 30, stripe: { product: "prod_plus", price: "price_plus" } },
       basic: { credits: 0, stripe: { product: "prod_basic", price: "price_basic" } },
@@ -51,7 +52,7 @@ async function fixture(paidPrice: 10 | 15 = 15) {
   const readPlan = () => billing.subscriptions.get(id);
   const plan = async () => {
     const current = await readPlan();
-    const name: "free" | "plus" | "pro" | "basic" = current.plan;
+    const name: "free" | "plus" | "pro" | "basic" | "equal" = current.plan;
     // @ts-expect-error The subscription getter preserves the app's literal plan names.
     const invalid: "outside" = current.plan;
     void invalid;
@@ -1052,4 +1053,321 @@ test("an overlapping Stripe invoice is retained and retried until its dates are 
   await wallet.consume(id, time.operationId(), 5);
   expect((await send("invoice.paid", invoice)).status).toBe(200);
   expect((await wallet.balance(id)).available).toBe(55);
+});
+
+/* Period boundaries, retries and payment ordering */
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+const available = async (f: Fixture) => (await f.wallet.balance(f.id)).available;
+const reads = async (f: Fixture) => [(await f.readPlan()).plan, await available(f)];
+async function paid(f: Fixture) {
+  expect((await f.send("invoice.paid", f.invoice)).status).toBe(200);
+}
+function change(f: Fixture, target = "pro", seconds = 30) {
+  f.time.advance(seconds * 1000);
+  f.invoice.id = "in_change";
+  f.invoice.billing_reason = "subscription_update";
+  f.line.parent.subscription_item_details.proration = true;
+  f.line.period.start += seconds;
+  f.item.price.product = f.line.pricing.price_details.product = "prod_" + target;
+  f.item.price.id = f.line.pricing.price_details.price = "price_" + target;
+}
+function next(f: Fixture) {
+  f.invoice.id = "in_next";
+  f.invoice.billing_reason = "subscription_cycle";
+  f.line.period = { start: f.item.current_period_end, end: f.item.current_period_end + 2000 };
+}
+for (const update of [false, true])
+  test("equal quota " + update, async () => {
+    const f = await fixture();
+    await paid(f);
+    await f.wallet.consume(f.id, f.time.operationId(), 60);
+    change(f, "equal");
+    if (update) await f.send("customer.subscription.updated", f.sub);
+    const status = (await f.send("invoice.paid", f.invoice)).status;
+
+    expect([status, ...(await reads(f))]).toEqual([200, "equal", 60]);
+  });
+for (const state of ["past_due", "paused"])
+  test("upgrade then " + state, async () => {
+    const f = await fixture();
+    f.item.price.product = f.line.pricing.price_details.product = "prod_plus";
+    f.item.price.id = f.line.pricing.price_details.price = "price_plus";
+    await paid(f);
+    await f.wallet.consume(f.id, f.time.operationId(), 30);
+    change(f);
+    await f.send("customer.subscription.updated", f.sub);
+    await paid(f);
+    await f.wallet.consume(f.id, f.time.operationId(), 10);
+    const initial = await reads(f);
+    f.sub.status = state;
+    await f.send("customer.subscription.updated", f.sub);
+    const inactive = await reads(f);
+    f.sub.status = "active";
+    await f.send("customer.subscription.updated", f.sub);
+
+    expect([initial, inactive, await reads(f)]).toEqual([
+      ["pro", 50],
+      ["free", 0],
+      ["pro", 50],
+    ]);
+  });
+for (const confirmed of [false, true])
+  test("effective cancellation, future cycle, paid = " + confirmed, async () => {
+    const f = await fixture();
+    await paid(f);
+    next(f);
+    if (confirmed) await paid(f);
+    else {
+      f.item.current_period_start = f.line.period.start;
+      f.item.current_period_end = f.line.period.end;
+      await f.send("customer.subscription.updated", f.sub);
+    }
+    f.sub.status = "canceled";
+    expect((await f.send("customer.subscription.deleted", f.sub)).status).toBe(200);
+    const after = await reads(f);
+    f.time.advance(2_000_000);
+
+    expect([after, await reads(f)]).toEqual([
+      ["free", 0],
+      ["free", 0],
+    ]);
+  });
+for (const when of ["before", "after"])
+  test("refund reversal " + when + " boundary", async () => {
+    const f = await fixture();
+    await f.send("invoice.paid", { ...f.invoice, id: "in_present" });
+    next(f);
+    f.invoice.id = "in_first";
+    await paid(f);
+    await f.send("charge.refunded", f.charges.ch_sub);
+    if (when === "after") f.time.advance(2_000_000);
+    f.charges.ch_sub.amount_refunded = 0;
+    const status = (await f.send("refund.failed", { id: "re_sub", charge: "ch_sub" })).status;
+    if (when === "before") f.time.advance(2_000_000);
+
+    expect([status, ...(await reads(f))]).toEqual([200, "pro", 60]);
+  });
+test("old invoice replay after upgrade", async () => {
+  const f = await fixture();
+  f.item.price.product = f.line.pricing.price_details.product = "prod_plus";
+  const base = structuredClone(f.invoice);
+  await paid(f);
+  change(f);
+  await paid(f);
+  await f.wallet.consume(f.id, f.time.operationId(), 10);
+  await f.send("invoice.paid", base);
+  await f.plugin.refresh(f.id);
+  expect(await reads(f)).toEqual(["pro", 50]);
+});
+test("same paid invoice in parallel", async () => {
+  const f = await fixture();
+  const responses = await Promise.all([f.send("invoice.paid", f.invoice), f.send("invoice.paid", f.invoice)]);
+  for (const r of responses)
+    if (r.status === 503) await paid(f);
+    else expect(r.status).toBe(200);
+
+  expect(await reads(f)).toEqual(["pro", 60]);
+});
+test("downgrade next cycle + restore + old invoice replay", async () => {
+  const f = await fixture();
+  await paid(f);
+  await f.wallet.consume(f.id, f.time.operationId(), 20);
+  const old = structuredClone(f.invoice);
+  next(f);
+  f.line.pricing.price_details.product = "prod_plus";
+  await paid(f);
+  await f.plugin.refresh(f.id);
+  const before = await reads(f);
+  f.time.advance(2_000_000);
+  const after = await reads(f);
+  await f.send("invoice.paid", old);
+
+  expect([before, after, await reads(f)]).toEqual([
+    ["pro", 40],
+    ["plus", 30],
+    ["plus", 30],
+  ]);
+});
+test("future refund before the invoice, then reversal within previous cycle", async () => {
+  const f = await fixture();
+  await f.send("invoice.paid", { ...f.invoice, id: "in_present" });
+  next(f);
+  f.invoice.id = "in_first";
+  Object.assign(f.stripeClient.invoices, { retrieve: async () => f.invoice });
+  expect((await f.send("charge.refunded", f.charges.ch_sub)).status).toBe(200);
+  await paid(f);
+  f.charges.ch_sub.amount_refunded = 0;
+  const status = (await f.send("refund.failed", { id: "re_sub", charge: "ch_sub" })).status;
+  f.time.advance(2_000_000);
+
+  expect([status, ...(await reads(f))]).toEqual([200, "pro", 60]);
+});
+test("a balance read racing one atomic debit cannot mix two ledger states", async () => {
+  const f = await fixture();
+  await paid(f);
+  await f.wallet.purchase(f.id, "pack", 40);
+  const before = await available(f);
+  let ran = false;
+  const find = f.adapter.findOne.bind(f.adapter);
+  const model = "billingAccounts";
+  f.adapter.findOne = async <T>(q: Parameters<typeof find>[0]) => {
+    const row = await find<T>(q);
+    if (q.model === model && !ran) {
+      ran = true;
+      await f.wallet.consume(f.id, f.time.operationId(), 70);
+    }
+    return row;
+  };
+  const during = await available(f);
+  f.adapter.findOne = find;
+  const after = await available(f);
+  expect(ran).toBe(true);
+
+  expect([before, [before, after].includes(during), after]).toEqual([100, true, 30]);
+});
+test("settlement while suspended updates counters on return", async () => {
+  const f = await fixture();
+  await paid(f);
+  const h = f.time.operationId();
+  await f.wallet.reserve(f.id, h, 20);
+  f.sub.status = "past_due";
+  await f.send("customer.subscription.updated", f.sub);
+  await f.wallet.settle(f.id, h, 12);
+  f.sub.status = "active";
+  await f.send("customer.subscription.updated", f.sub);
+  const model = "billingPeriods";
+  const row = await f.adapter.findOne<{ creditsConsumed: number; requestCount: number }>({
+    model,
+    where: [{ field: "userId", value: f.id }],
+  });
+
+  expect([await available(f), row?.creditsConsumed, row?.requestCount]).toEqual([48, 12, 1]);
+});
+test("exhausted lower plan gets full paid quota with no second grant on replay", async () => {
+  const f = await fixture();
+  f.item.price.product = f.line.pricing.price_details.product = "prod_plus";
+  f.item.price.id = f.line.pricing.price_details.price = "price_plus";
+  await paid(f);
+  await f.wallet.consume(f.id, f.time.operationId(), 30);
+  change(f);
+  await f.send("customer.subscription.updated", f.sub);
+  await paid(f);
+  const first = await available(f);
+  await f.wallet.consume(f.id, f.time.operationId(), 5);
+  await paid(f);
+  await f.plugin.refresh(f.id);
+
+  expect([first, await available(f)]).toEqual([60, 55]);
+});
+
+for (const update of [false, true])
+  test("immediate paid downgrade update first = " + update, async () => {
+    const f = await fixture();
+    await paid(f);
+    await f.wallet.consume(f.id, f.time.operationId(), 20);
+    change(f, "plus");
+    if (update) expect((await f.send("customer.subscription.updated", f.sub)).status).toBe(200);
+    await paid(f);
+    const first = await reads(f);
+    await f.wallet.consume(f.id, f.time.operationId(), 5);
+    await f.plugin.refresh(f.id);
+    await paid(f);
+    expect([first, await reads(f)]).toEqual([
+      ["plus", 30],
+      ["plus", 25],
+    ]);
+  });
+
+test("a refund reversal cannot revive a canceled subscription", async () => {
+  const f = await fixture();
+  await f.send("invoice.paid", { ...f.invoice, id: "in_present" });
+  next(f);
+  f.invoice.id = "in_first";
+  await paid(f);
+  await f.send("charge.refunded", f.charges.ch_sub);
+  f.sub.status = "canceled";
+  await f.send("customer.subscription.deleted", f.sub);
+  f.charges.ch_sub.amount_refunded = 0;
+  await f.send("refund.failed", { id: "re_sub", charge: "ch_sub" });
+  f.time.advance(2_000_000);
+  expect(await reads(f)).toEqual(["free", 0]);
+});
+
+test("an early invoice for the retired Stripe subscription cannot cut the new subscription", async () => {
+  const f = await fixture();
+  await paid(f);
+  next(f);
+  await paid(f);
+  f.sub.status = "canceled";
+  const other = structuredClone(f.sub);
+  other.id = "sub_b";
+  other.status = "active";
+  const item = other.items.data[0]!;
+  item.subscription = other.id;
+  item.id = "si_b";
+  item.current_period_end += 1000;
+  item.price.product = "prod_plus";
+  f.subscriptions.push(other);
+  await f.send("customer.subscription.deleted", f.sub);
+  f.time.advance(2_000_000);
+  expect(await reads(f)).toEqual(["plus", 0]);
+});
+
+test("payment, replay and unsupported delivery have distinguishable audit outcomes", async () => {
+  const f = await fixture();
+  await paid(f);
+  await paid(f);
+  await f.send("customer.created", { id: "cus_123" });
+  const rows = await f.adapter.findMany<{ status: string; payload: { reason?: string } }>({
+    model: "billingWebhookEvents",
+  });
+  expect(rows.map((r) => r.payload.reason ?? r.status).sort()).toEqual([
+    "duplicate_payment",
+    "processed",
+    "unsupported_event",
+  ]);
+});
+
+/* Same verified, adjacent terms in every delivery order. */
+for (const order of ["123", "132", "213", "231", "312", "321"]) {
+  test("Stripe dates remain authoritative with the latest cycle visible, order " + order, async () => {
+    const f = await fixture();
+    await paid(f);
+    await f.wallet.consume(f.id, f.time.operationId(), 15);
+    const start = f.item.current_period_start;
+    f.item.current_period_start = start + 6000;
+    f.item.current_period_end = start + 8000;
+    for (const index of order + order) {
+      f.invoice.id = "in_cycle_" + index;
+      const t = start + Number(index) * 2000;
+      f.line.period = { start: t, end: t + 2000 };
+      await paid(f);
+    }
+    const calls = f.reads();
+    for (const [i, remaining] of [45, 60, 60, 60, 0].entries()) {
+      if (i) f.time.advance(1);
+      expect(await available(f)).toBe(remaining);
+      if (remaining) {
+        await f.wallet.consume(f.id, f.time.operationId(), 1);
+        f.time.advance((start + (i + 1) * 2000) * 1000 - +f.time.now() - 1);
+        expect(await available(f)).toBe(remaining - 1);
+      }
+    }
+    expect(f.reads()).toBe(calls);
+  });
+}
+
+test("reversing a refund changes the balance without bypassing a Stripe pause", async () => {
+  const f = await fixture();
+  await paid(f);
+  await f.wallet.consume(f.id, f.time.operationId(), 15);
+  f.sub.status = "paused";
+  await f.send("customer.subscription.paused", f.sub);
+  await f.send("charge.refunded", f.charges.ch_sub);
+  f.charges.ch_sub.amount_refunded = 0;
+  await f.send("refund.failed", { id: "re_sub", charge: "ch_sub" });
+  expect(await reads(f)).toEqual(["free", 0]);
+  f.sub.status = "active";
+  await f.send("customer.subscription.resumed", f.sub);
+  expect(await reads(f)).toEqual(["pro", 45]);
 });

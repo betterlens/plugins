@@ -93,7 +93,7 @@ export async function subscription<P extends string>(
   let period = { id: periodId(sub.id, item.current_period_start) };
   const conflict = active.length > 1 ? ("web" as const) : undefined;
   const separate = invoice && invoice.subscriptionId !== sub.id;
-  if (invoice && !separate && invoice.end > item.current_period_start) {
+  if (invoice && !separate && invoice.end * 1000 > +now()) {
     if (invoice.itemId !== item.id) throw new Error("Stripe subscription item mismatch");
     if (invoice.change) {
       if (
@@ -106,7 +106,8 @@ export async function subscription<P extends string>(
       period = invoice;
     } else if (invoice.id === period.id) {
       period = invoice;
-    } else if (invoice.start >= item.current_period_end) {
+    } else if (invoice.start >= item.current_period_end || invoice.end <= item.current_period_start) {
+      // The subscription snapshot can be on either side of this paid term.
       if (sub.cancel_at && sub.cancel_at <= invoice.start) throw new Error("Unconfirmed Stripe renewal");
       return {
         source: "web",
@@ -120,7 +121,7 @@ export async function subscription<P extends string>(
     } else if (invoice.start > item.current_period_start) {
       // A new cycle overlaps Stripe's current dates. Keep its receipt until Stripe confirms the switch.
       return { retry: true, invoice };
-    }
+    } else return { ignored: true, reason: "older_period" };
   }
   if (expiresAt <= now()) return { blocked: "web", conflict, expiredAt: expiresAt };
   return {

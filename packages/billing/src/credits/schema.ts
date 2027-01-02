@@ -133,7 +133,7 @@ export const periodSchema = {
       reference: { type: "string", required: true, unique: true },
       periodId: { type: "string", required: false },
       amount: units,
-      packId: { type: "string", required: false },
+      productId: { type: "string", required: false },
       quantity: { type: "number", required: false },
       purchasedAt: { type: "date", required: false },
       refundAmount: units,

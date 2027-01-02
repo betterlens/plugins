@@ -25,6 +25,7 @@ export interface BillingViews {
   };
   credits?: {
     active(): Where;
+    expireOpening(accounts: Funds[]): Promise<void>;
     balance(row: Funds, period?: Period | null): Credits & Usage & { available: number };
   };
   licenses?: {
@@ -111,6 +112,7 @@ export async function billingSnapshot(db: Reader, views?: BillingViews, id?: str
       where: [...where, ...views.credits.active()],
       select: allowance,
     }));
+  if (funds && !period?.quota) await views.credits?.expireOpening([funds]);
   const wallet = funds && views.credits?.balance(funds, period);
   const active =
     views.licenses &&
@@ -196,6 +198,7 @@ export async function balances(db: Reader, views: BillingViews | undefined, q: P
   const project = views?.credits;
   if (!project) throw new APIError("NOT_FOUND");
   const rows = await db.findMany<Funds>({ ...wallets, ...range(q, initialized) });
+  await project.expireOpening(rows);
   const ids = rows.slice(0, pageSize).map((row) => row.userId);
   const periodsByUser = new Map(
     (ids.length

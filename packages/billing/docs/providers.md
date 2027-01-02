@@ -127,17 +127,17 @@ Send events to `POST /api/auth/revenuecat/webhook` with `Authorization: Bearer <
 
 ## Webhook history
 
-For Stripe and RevenueCat, run Better Auth migrations before deploying the new handlers. Each authenticated delivery creates a separate row in `billingWebhookEvents`. Search by provider and event ID to see retries. The user link is optional and clears on account deletion.
+For Stripe and RevenueCat, run Better Auth migrations before deploying the new handlers. Each authenticated delivery attempts to write a separate row in `billingWebhookEvents`. Search by provider and event ID to see retries. The user link is optional and clears on account deletion.
 
 - `processed` means the handler completed.
-- `ignored` covers detected duplicates, stale events and events outside the configured environment or supported flow.
-- `failed` records a processing error code. Temporary verification failures return HTTP 503 for redelivery. Authentication failures never enter this table.
+- `ignored` covers detected duplicates, stale events and events outside the configured environment or supported flow. Read `payload.reason` for the decision, such as `duplicate_payment` or `older_period`.
+- `failed` records a processing error code. Temporary verification failures return HTTP 503 for redelivery. Authenticated malformed RevenueCat event objects record a failure. Authentication failures never enter this table.
 
 The log keeps selected transaction identifiers and timing fields. It excludes request headers, customer attributes and raw error messages. Logging failures do not change payment results. Each delivery removes up to 100 rows older than 90 days. Cleanup resumes with the next delivery after an idle period.
 
 ## Database
 
-**Breaking schema change.** This branch targets fresh databases. Existing installations need a separately verified conversion of accounts, receipts, outstanding holds and balances before rollout. Schema creation alone cannot recover that data.
+**Breaking schema change.** Use Billing and Connector 0.5 together. For existing 0.3 or 0.4 installations follow the offline conversion in `scripts/README.md` in the plugins repository before rollout. Schema creation alone cannot transfer the old balances, holds and receipts.
 
 Apply Better Auth migrations with billing registered. For SQLite, run `db.exec("PRAGMA foreign_keys = ON")` on every connection before migrations or requests. Check that `PRAGMA foreign_keys` returns 1. The application owns this setting.
 
@@ -147,7 +147,7 @@ Apply Better Auth migrations with billing registered. For SQLite, run `db.exec("
 | `billingAccounts` | All configurations | One account per user, permanent credits, reservations, checkout and provider ownership as applicable |
 | `billingPeriods` | Subscriptions or credits | Effective dates, plan, quota, remaining allowance and usage counters |
 | `billingUsage` | Credits | Reservations, consumption and releases |
-| `billingPayments` | Subscriptions or credits | One receipt per payment reference and its cumulative refund adjustments |
+| `billingPayments` | Subscriptions or credits | Payment reference, purchased product, amount, optional period ID and cumulative refund adjustments |
 | `billingWelcomeCredits` | Initial credits | Claimed identity hashes |
 | `billingLicenses` | Licenses | One row per recurring subscription with status, expiry, encrypted code and optional device binding |
 

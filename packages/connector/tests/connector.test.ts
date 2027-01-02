@@ -779,3 +779,27 @@ test("a busy connector rejects excess reads and releases slots on completion", a
   for (const response of await Promise.all(pending)) expect(response.status).toBe(200);
   expect((await read()).status).toBe(200);
 });
+
+test("the dashboard and wallet agree after an unused opening allowance is superseded", async () => {
+  const time = clock();
+  const bill = billing({
+    catalog: { subscriptions: { pro: { credits: 60, stripe: { product: "prod_month", price: "month" } } } },
+    providers: { stripe },
+    credits: { initialCredits: 15, now: time.now },
+  });
+  const { user, request } = await setup([bill, connector({ transport: "http", apiKey: key })]);
+  const { id } = await user();
+  await bill.credits.renew(id, {
+    id: "first",
+    amount: 60,
+    startsAt: new Date(+time.now() + 1000),
+    expiresAt: new Date(+time.now() + 2000),
+  });
+  for (const available of [15, 60, 0]) {
+    const read = async (path: string) => (await request(base + "billing" + path, undefined, headers)).json();
+    expect((await read("?userId=" + id)).credits.available).toBe(available);
+    expect((await read("/credits")).items[0].credits.available).toBe(available);
+    expect((await bill.credits.balance(id)).available).toBe(available);
+    time.advance(1000);
+  }
+});

@@ -1009,3 +1009,295 @@ test("a renewal with a stale entitlement retries without consuming its future gr
   await provider.refresh(id);
   expect((await wallet.balance(id)).available).toBe(90);
 });
+
+/* Period boundaries, retries and payment ordering */
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+const available = async (f: Fixture) => (await f.wallet.balance(f.id)).available;
+const reads = async (f: Fixture) => [(await f.readPlan()).plan, await available(f)];
+function sale(f: Fixture, n = 1) {
+  const start = Date.parse(f.current.expires_date) + (n - 1) * 300000;
+  return {
+    product_id: "monthly",
+    transaction_id: "next" + n,
+    store: "APP_STORE",
+    price: 5,
+    purchased_at_ms: start,
+    expiration_at_ms: start + 300000,
+  };
+}
+function display(f: Fixture, e: ReturnType<typeof sale>) {
+  Object.assign(f.current, {
+    store_transaction_id: e.transaction_id,
+    purchase_date: new Date(e.purchased_at_ms).toISOString(),
+    expires_date: new Date(e.expiration_at_ms).toISOString(),
+  });
+}
+async function start(f: Fixture) {
+  await f.provider.refresh(f.id);
+  await f.wallet.consume(f.id, f.time.operationId(), 75);
+}
+test("a transfer after early renewal cannot reactivate the previous account", async () => {
+  const f = await fixture();
+  await start(f);
+  const next = sale(f);
+  expect((await f.send("RENEWAL", next)).status).toBe(200);
+  const other = await f.transferTo("other@example.org");
+  expect(
+    (
+      await f.send("TRANSFER", {
+        environment: undefined,
+        app_user_id: undefined,
+        transferred_from: ["demo:" + f.id],
+        transferred_to: ["demo:" + other],
+      })
+    ).status,
+  ).toBe(200);
+  const before = await reads(f);
+  f.time.advance(300000);
+  display(f, next);
+  await f.provider.refresh(other);
+
+  expect([before, await reads(f), await f.plan(other)]).toEqual([["free", 0], ["free", 0], "pro"]);
+});
+for (const update of [false, true])
+  test("renewals arrive out of order, provider displays latest = " + update, async () => {
+    const f = await fixture();
+    await start(f);
+    const a = [sale(f), sale(f, 2), sale(f, 3)];
+    if (update) display(f, a[2]!);
+    const statuses = [];
+    for (const i of [2, 0, 1]) statuses.push((await f.send("RENEWAL", a[i])).status);
+    const v = [await reads(f)];
+    for (let i = 0; i < 3; i++) {
+      f.time.advance(300000);
+      v.push(await reads(f));
+    }
+
+    expect([statuses, v]).toEqual([
+      [200, 200, 200],
+      [
+        ["pro", 25],
+        ["pro", 100],
+        ["pro", 100],
+        ["pro", 100],
+      ],
+    ]);
+  });
+test("trial to future paid renewal preserves welcome until the boundary", async () => {
+  const f = await fixture(15);
+  f.current.period_type = "trial";
+  f.current.price = { amount: 0 };
+  await f.provider.refresh(f.id);
+  const before = await available(f);
+  const next = sale(f);
+  expect((await f.send("RENEWAL", next)).status).toBe(200);
+  const until = await available(f);
+  f.time.advance(300000);
+
+  expect([before, until, await available(f)]).toEqual([15, 15, 100]);
+});
+test("a normal cancellation does not cut a paid term", async () => {
+  const f = await fixture();
+  await start(f);
+  const e = {
+    product_id: "monthly",
+    transaction_id: "one",
+    store: "APP_STORE",
+    price: 5,
+    cancel_reason: "UNSUBSCRIBE",
+  };
+  expect((await f.send("CANCELLATION", e)).status).toBe(200);
+  const before = await reads(f);
+  f.time.advance(300000);
+
+  expect([before, await reads(f)]).toEqual([
+    ["pro", 25],
+    ["free", 0],
+  ]);
+});
+test("a future refund then a replay keeps the previous allowance", async () => {
+  const f = await fixture();
+  await start(f);
+  const n = sale(f);
+  expect((await f.send("RENEWAL", n)).status).toBe(200);
+  f.time.advance(1000);
+  await f.send("CANCELLATION", { ...n, cancel_reason: "CUSTOMER_SUPPORT", price: -5 });
+  await f.send("RENEWAL", n);
+  const before = await reads(f);
+  f.time.advance(300000);
+
+  expect([before, await reads(f)]).toEqual([
+    ["pro", 25],
+    ["free", 0],
+  ]);
+});
+test("normal paid rollover, hold, pack and restore", async () => {
+  const f = await fixture();
+  await start(f);
+  f.time.advance(290000);
+  await f.wallet.purchase(f.id, "pack", 30);
+  const h = f.time.operationId();
+  await f.wallet.reserve(f.id, h, 35);
+  const n = sale(f);
+  await f.send("RENEWAL", n);
+  const before = await available(f);
+  f.time.advance(10000);
+  await f.wallet.settle(f.id, h, 20);
+  const after = await available(f);
+  await f.wallet.consume(f.id, f.time.operationId(), 10);
+  display(f, n);
+  await f.provider.refresh(f.id);
+  await f.provider.refresh(f.id);
+
+  expect([before, after, await available(f)]).toEqual([20, 130, 120]);
+});
+test("a duplicate old renewal cannot restore an exhausted newer period", async () => {
+  const f = await fixture();
+  await start(f);
+  const n = sale(f);
+  const old = {
+    ...n,
+    transaction_id: "one",
+    purchased_at_ms: n.purchased_at_ms - 300000,
+    expiration_at_ms: n.purchased_at_ms,
+  };
+  display(f, n);
+  f.time.advance(300000);
+  await f.send("RENEWAL", n);
+  await f.wallet.consume(f.id, f.time.operationId(), 100);
+  await f.send("RENEWAL", old);
+  await f.provider.refresh(f.id);
+
+  expect(await reads(f)).toEqual(["pro", 0]);
+});
+test("TestFlight on production is access-only at renewal", async () => {
+  const f = await fixture(15, "PRODUCTION");
+  await f.send("INITIAL_PURCHASE");
+  await f.wallet.consume(f.id, f.time.operationId(), 15);
+  const n = sale(f);
+  display(f, n);
+  f.time.advance(300000);
+  await f.send("RENEWAL", n);
+  await f.provider.refresh(f.id);
+
+  expect(await reads(f)).toEqual(["pro", 0]);
+});
+test("old expiry, early receipt, later event w/o active entitlement", async () => {
+  const f = await fixture();
+  await start(f);
+  const n = sale(f);
+  await f.send("RENEWAL", n);
+  f.time.advance(300000);
+  Object.assign(f.subscriber, { entitlements: {} });
+  const before = await reads(f);
+  const status = (
+    await f.send("EXPIRATION", {
+      transaction_id: "one",
+      expiration_at_ms: n.purchased_at_ms,
+      store: "APP_STORE",
+      product_id: "monthly",
+    })
+  ).status;
+
+  expect([before, status, await reads(f)]).toEqual([["pro", 100], 200, ["pro", 100]]);
+});
+test("monthly credit pack refund before payment and refund reversal", async () => {
+  const f = await fixture();
+  await start(f);
+  const e = { product_id: "pack", transaction_id: "pack-one", store: "APP_STORE", price: 5 };
+  await f.send("CANCELLATION", { ...e, cancel_reason: "CUSTOMER_SUPPORT", price: -5 });
+  await f.send("NON_RENEWING_PURCHASE", e);
+  const before = await available(f);
+  f.time.advance(1000);
+  await f.send("REFUND_REVERSED", e);
+  await f.send("NON_RENEWING_PURCHASE", e);
+
+  expect([before, await available(f)]).toEqual([25, 55]);
+});
+test("effective paid change with earlier end and old receipt replay", async () => {
+  const f = await fixture();
+  f.current.store = "play_store";
+  Object.assign(f.current, { product_plan_identifier: "basic" });
+  await f.provider.refresh(f.id);
+  await f.wallet.consume(f.id, f.time.operationId(), 40);
+  f.time.advance(10000);
+  const n = sale(f);
+  const update = {
+    ...n,
+    store: "PLAY_STORE",
+    purchased_at_ms: +f.time.now(),
+    expiration_at_ms: +f.time.now() + 200000,
+  };
+  display(f, update);
+  Object.assign(f.current, { product_plan_identifier: null });
+  const status = (await f.send("INITIAL_PURCHASE", update)).status;
+  const before = await available(f);
+  await f.wallet.consume(f.id, f.time.operationId(), 5);
+  await f.provider.refresh(f.id);
+  await f.send("INITIAL_PURCHASE", update);
+
+  expect([status, before, await reads(f)]).toEqual([200, 100, ["pro", 95]]);
+});
+test("stale entitlement requires redelivery before it confirms the new dates", async () => {
+  const f = await fixture();
+  await start(f);
+  const n = sale(f);
+  Object.assign(f.subscriber.entitlements.paid, { expires_date: f.current.expires_date });
+  display(f, n);
+  const first = (await f.send("RENEWAL", n)).status;
+  const before = await reads(f);
+  f.time.advance(300001);
+  Object.assign(f.subscriber.entitlements.paid, { expires_date: f.current.expires_date });
+  const second = (await f.send("RENEWAL", n)).status;
+  await f.provider.refresh(f.id);
+
+  expect([first, before, second, await reads(f)]).toEqual([503, ["pro", 25], 200, ["pro", 100]]);
+});
+
+test("welcome credits cannot reappear after an early paid first term expires without activity", async () => {
+  const f = await fixture(15);
+  f.current.period_type = "trial";
+  f.current.price = { amount: 0 };
+  await f.provider.refresh(f.id);
+  const next = sale(f);
+  await f.send("RENEWAL", next);
+  f.time.advance(299999);
+  expect(await available(f)).toBe(15);
+  f.time.advance(300001);
+  expect(await reads(f)).toEqual(["free", 0]);
+  await expect(f.wallet.consume(f.id, f.time.operationId(), 1)).rejects.toThrow("INSUFFICIENT_CREDITS");
+});
+
+test("only the expiring transaction ends, even when its successor starts later", async () => {
+  const f = await fixture();
+  await start(f);
+  const later = sale(f, 2);
+  await f.send("RENEWAL", later);
+  f.time.advance(300000);
+  Object.assign(f.subscriber, { entitlements: {} });
+  await f.send("EXPIRATION", { store: "APP_STORE", transaction_id: "one", expiration_at_ms: +f.time.now() });
+  expect(await reads(f)).toEqual(["free", 0]);
+  f.time.advance(300000);
+  expect(await reads(f)).toEqual(["pro", 100]);
+});
+
+test("a late release cannot resurrect welcome credits replaced by a short first term", async () => {
+  const f = await fixture(15);
+  const hold = f.time.operationId();
+  await f.wallet.reserve(f.id, hold, 15);
+  f.current.expires_date = new Date(+f.time.now() + 10000).toISOString();
+  await f.provider.refresh(f.id);
+  f.time.advance(10000);
+  expect((await f.wallet.release(f.id, hold)).available).toBe(0);
+  expect(await reads(f)).toEqual(["free", 0]);
+});
+test("an invalid authenticated purchase leaves a redacted failure, an invalid token leaves nothing", async () => {
+  const f = await fixture();
+  const invalid = { quantity: 0, subscriber_attributes: { private: "never-store" } };
+  expect((await f.send("NON_RENEWING_PURCHASE", invalid, "bad")).status).toBe(401);
+  expect((await f.send("NON_RENEWING_PURCHASE", invalid)).status).toBe(400);
+  const rows = await f.adapter.findMany({ model: "billingWebhookEvents" });
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ status: "failed", error: "BAD_REQUEST" });
+  expect(JSON.stringify(rows)).not.toContain("never-store");
+});

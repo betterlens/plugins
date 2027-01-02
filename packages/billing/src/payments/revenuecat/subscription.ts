@@ -153,17 +153,18 @@ export async function subscriber<P extends string>(
   const matchesOther =
     other && purchase?.id === transactionId(environment, other.store, other.store_transaction_id);
   const newer = purchase?.starts && current.purchase_date && +current.purchase_date > purchase.starts;
-  if (expected && id !== purchase.id && !newer && !matchesOther) {
-    // The authenticated renewal can already cover the next cycle while the subscriber
-    // endpoint still lists the preceding transaction for the same product.
+  if (expected && id !== purchase.id && !matchesOther) {
+    // An authenticated, non-overlapping renewal can precede or follow
+    // the transaction currently displayed for this product.
     if (
       purchase.renewal &&
       purchase.store === current.store &&
       plan &&
       purchase.plan === plan &&
       purchase.starts &&
-      purchase.starts >= +current.expires_date &&
       purchase.expires &&
+      (purchase.starts >= +current.expires_date ||
+        (current.purchase_date && purchase.expires <= +current.purchase_date)) &&
       purchase.expires > purchase.starts &&
       !current.refunded_at &&
       !other
@@ -177,7 +178,7 @@ export async function subscriber<P extends string>(
         period: { id: purchase.id, reference: purchase.id, paidPlan: plan, ifClaimed: "access-only" },
       };
     }
-    return { retry: true, invoice };
+    if (!newer) return { retry: true, invoice };
   }
   if (expected && id === purchase.id && purchase.plan !== plan)
     throw new Error("RevenueCat product mismatch");
