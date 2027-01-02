@@ -60,6 +60,8 @@ export const revenuecat = {
 - **iOS** — Use the App Store product ID. Put mutually exclusive plans in [one subscription group](https://developer.apple.com/app-store/subscriptions/). [Introductory upgrades](https://www.revenuecat.com/docs/subscription-guidance/managing-subscriptions) can temporarily overlap.
 - **Android** — For a subscription, include the [base plan](https://developer.android.com/google/play/billing/subscriptions) in the ID, such as `pro:monthly`. For a pack, use the product ID. Configure [subscription replacement](https://www.revenuecat.com/docs/tools/paywalls/creating-paywalls/product-changes) when switching products.
 
+With `environment: "PRODUCTION"`, a verified App Store sandbox subscription can provide test access when there is no protected live plan. It grants no paid allowance or packs. Test the full purchase and credit flow against a separate `SANDBOX` configuration.
+
 Each mobile offer requires both `ios` and `android`. IDs must be unique within each store. Follow the [mobile checkout flow](subscriptions.md#mobile-checkout) before starting a subscription.
 
 ## Change a price
@@ -108,7 +110,7 @@ Send signed events to `POST /api/auth/stripe/webhook`. Configure the events for 
 | Subscriptions and licenses | `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `customer.subscription.paused`, `customer.subscription.resumed` | Read the customer's current subscriptions, including when a notification concerns an older one. |
 | Checkout | `checkout.session.completed`, `checkout.session.async_payment_succeeded` | Refresh the plan or license, or grant a paid pack once per session. |
 | Subscription and license reservations | `checkout.session.expired`, `checkout.session.async_payment_failed` | Release the matching reservation. |
-| Monthly credits and licenses | `invoice.paid` | Apply a paid cycle, a positive upgrade proration on a subscription update, or a license payment. |
+| Monthly credits and licenses | `invoice.paid` | Apply a paid cycle, a positive adjustment for a paid plan change on a subscription update, or a license payment. |
 | Refunds and reversals | `charge.refunded`, `refund.updated`, `refund.failed` | Adjust the original credit payment or recheck the current license invoice. |
 
 Monthly credits and device licenses require [invoice parent details](https://docs.stripe.com/changelog/basil/2025-03-31/adds-new-parent-field-to-invoicing-objects) and [line pricing](https://docs.stripe.com/changelog/basil/2025-03-31/invoice-pricing-configurations) from API version `2025-03-31.basil` or later. A paid subscription invoice missing these details returns HTTP 503. Check the endpoint version and confirm the plugin receives a corrected invoice. Repeated deliveries grant credits once.
