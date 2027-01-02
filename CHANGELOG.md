@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
-- **Billing and Connector** use a new [database schema](packages/billing/docs/providers.md#database). Verified renewals take effect at their contractual start. Paid plan changes grant a full quota. Reads use local periods. The webhook log retains 90 days of deliveries.
+- **Billing 0.5.0 and Connector 0.5.0** use a new [database schema](packages/billing/docs/providers.md#database). Verified renewals take effect at their contractual start. Paid plan changes grant a full quota. Reads use local periods. The webhook log retains 90 days of deliveries.
+- **Upgrade together.** Follow the [offline conversion guide](scripts/README.md) before serving existing accounts. Standard migrations alone leave balances and receipts in the old tables.
 
 ## 0.6.0
 

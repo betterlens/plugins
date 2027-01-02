@@ -99,3 +99,59 @@ test("conversion refuses missing evidence and rolls back a partially imported le
   await convert([fact]);
   expect(await adapter.count({ model: "billingPayments" })).toBe(2);
 });
+
+/* Access granted locally has an expiry but no provider transaction. */
+test("local access survives cutover until its exact expiry without a receipt or a refill", async () => {
+  const { now, advance } = clock();
+  const plugin = billing({
+    catalog: { subscriptions: { pro: { credits: 100, revenuecat: { ios: "month", android: "month" } } } },
+    providers: {
+      revenuecat: { environment: "SANDBOX", entitlement: "paid", apiKey: "test", webhookToken: token },
+    },
+    credits: { now },
+  });
+  const { adapter, user } = await setup([plugin]);
+  const { id: userId } = await user();
+  const expires = new Date(+now() + 1000);
+  const local = {
+    id: "local",
+    userId,
+    plan: "pro",
+    planExpiresAt: expires,
+    subscriptionId: null,
+    subscriptionSource: null,
+  };
+  const rows: Record<string, unknown[]> = {
+    billingAccounts: [local],
+    billingWallets: [
+      {
+        userId,
+        periodId: null,
+        periodExpiresAt: null,
+        periodCredits: 0,
+        permanentCredits: 40,
+        reservedCredits: 0,
+        touchedAt: now(),
+      },
+    ],
+  };
+  const source = { findMany: async <T>({ model }: { model: string }) => rows[model] as T[] };
+  const schema = {
+    billingAccounts: { fields: { plan: { type: "string" } } },
+    billingWallets: { fields: {} },
+  } as const;
+  rows.billingAccounts = [{ ...local, subscriptionSource: "ios" }];
+  await expect(convertBilling(source, schema, adapter, now())).rejects.toThrow("verified subscription");
+  rows.billingAccounts = [local];
+  await convertBilling(source, schema, adapter, now());
+  expect(await plugin.subscriptions.get(userId)).toEqual({
+    plan: "pro",
+    planExpiresAt: expires,
+    subscriptionSource: null,
+  });
+  expect(await adapter.count({ model: "billingPayments" })).toBe(0);
+  expect(await plugin.credits.balance(userId)).toMatchObject({ available: 40, periodCredits: 0 });
+  advance(1000);
+  expect((await plugin.subscriptions.get(userId)).plan).toBe("free");
+  expect((await plugin.credits.balance(userId)).available).toBe(40);
+});

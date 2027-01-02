@@ -13,6 +13,7 @@ type Wallet = Pick<StoredPeriod, "userId" | "periodCredits" | "creditsConsumed" 
   touchedAt: Date;
 };
 type Account = Pick<StoredPeriod, "userId" | "subscriptionId" | "subscriptionSource" | "plan"> & {
+  id: string;
   planExpiresAt: Date | null;
 };
 type Receipt = {
@@ -61,7 +62,23 @@ export async function convertBilling<T extends BetterAuthOptions>(
      * account stored only the displayed plan and expiry, including trials. */
     for (const a of accounts) {
       if (!a.planExpiresAt || a.planExpiresAt <= at || a.plan === "free") continue;
+      const w = byOwner.get(a.userId);
       const fact = evidence.get(a.userId);
+      // A local grant carries access only. Keep its original expiry without fabricating a purchase.
+      if (a.id && a.subscriptionSource === null && a.subscriptionId === null && !w?.periodId && !fact) {
+        await tx.create({
+          model: "billingPeriods",
+          data: {
+            userId: a.userId,
+            periodId: a.id,
+            plan: a.plan,
+            startsAt: at,
+            endsAt: a.planExpiresAt,
+            enabled: true,
+          },
+        });
+        continue;
+      }
       if (
         !fact ||
         !a.subscriptionSource ||
@@ -73,7 +90,6 @@ export async function convertBilling<T extends BetterAuthOptions>(
         fact.startsAt > at
       )
         throw Error("Missing verified subscription at cutover");
-      const w = byOwner.get(a.userId);
       if (w?.periodId && (w.periodId !== fact.periodId || w.periodExpiresAt?.getTime() !== +a.planExpiresAt))
         throw Error("Reconcile mismatched subscription and credit dates");
       if (!w?.periodId)
